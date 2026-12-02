@@ -285,6 +285,8 @@ class Found:
 ELF_MACHINE = {0x3E: "x64", 0xB7: "arm64"}
 PE_MACHINE = {0x8664: "x64", 0xAA64: "arm64"}
 MACHO_CPUTYPE = {0x01000007: "x64", 0x0100000C: "arm64"}
+# универсальный (fat) Mach-O: 0xCAFEBABE и перевёрнутый вариант
+FAT_MACHO_MAGIC = (b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca")
 
 
 def detect_arch(data):
@@ -300,6 +302,12 @@ def detect_arch(data):
             raise ValueError("не найдена PE-подпись")
         return _resolve(struct.unpack_from("<H", data, pe + 4)[0], PE_MACHINE,
                         "PE", "machine", "pe")
+    if data[:4] in FAT_MACHO_MAGIC:
+        # universal-бинарь содержит несколько срезов; правка одного из них
+        # оставит остальные нетронутыми, поэтому честнее отказаться
+        raise ValueError(
+            "универсальный (fat) Mach-O: распакуйте нужный срез через "
+            "`lipo -thin arm64 -output agy agy` и патчите его")
     if data[:4] in (b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe"):
         return _resolve(struct.unpack_from("<I", data, 4)[0], MACHO_CPUTYPE,
                         "Mach-O", "cputype", "macho")
@@ -334,20 +342,39 @@ def text_bounds(data):
 
 
 def _elf_text(data):
+    # EI_CLASS: 1 = ELF32 (заголовок секций 40 байт), 2 = ELF64 (64 байта)
+    if len(data) < 0x40:
+        return None
+    ei_class = data[4]
+    if ei_class not in (1, 2):
+        return None
     shoff = struct.unpack_from("<Q", data, 0x28)[0]
     shentsize = struct.unpack_from("<H", data, 0x3A)[0]
     shnum = struct.unpack_from("<H", data, 0x3C)[0]
     shstrndx = struct.unpack_from("<H", data, 0x3E)[0]
+    # минимум 40 байт на запись в ELF32 и 64 в ELF64; проверяем, что таблица
+    # целиком лежит внутри файла — иначе смещения поверят мусору
+    min_size = 40 if ei_class == 1 else 64
+    if shentsize < min_size or shnum == 0 or shstrndx >= shnum:
+        return None
+    if shoff + shnum * shentsize > len(data):
+        return None
     strtab = struct.unpack_from("<Q", data, shoff + shstrndx * shentsize + 0x18)[0]
+    if not (0 < strtab < len(data)):
+        return None
     for k in range(shnum):
         o = shoff + k * shentsize
         nameoff = struct.unpack_from("<I", data, o)[0]
-        name = data[strtab + nameoff:data.find(b"\0", strtab + nameoff)]
-        if name == b".text":
+        end = data.find(b"\0", strtab + nameoff)
+        if end < 0:
+            continue
+        if data[strtab + nameoff:end] == b".text":
             # fileoff (0x18), а не addr (0x10): в файле секция лежит по смещению
-            return (struct.unpack_from("<Q", data, o + 0x18)[0],
-                    struct.unpack_from("<Q", data, o + 0x10)[0],
-                    struct.unpack_from("<Q", data, o + 0x20)[0])
+            off = struct.unpack_from("<Q", data, o + 0x18)[0]
+            size = struct.unpack_from("<Q", data, o + 0x20)[0]
+            if off + size > len(data):
+                return None
+            return (off, struct.unpack_from("<Q", data, o + 0x10)[0], size)
     return None
 
 
@@ -428,11 +455,39 @@ class GoSymbols:
                 continue
             if not (0 < pc_off < len(data) - m and 0 < fn_off < len(data) - m):
                 continue
+            # ptrSize=8 и minLC=1 (x86) или 4 (ARM64)
+            ptr_size, min_lc = data[m + 7], data[m + 6]
+            if ptr_size != 8 or min_lc not in (1, 4):
+                continue
+            functab = m + pc_off
+            if functab + nfunc * 8 > len(data):
+                continue
+            # таблица обязана быть монотонной по смещениям, иначе бинарный
+            # поиск в who() выдаст чужую функцию: сравниваем выборку, чтобы
+            # не сканировать 200 тысяч записей на каждой проверке
+            if not self._looks_sorted(functab, nfunc):
+                continue
             self.nfunc = nfunc
-            self.functab = m + pc_off
+            self.functab = functab
             self.namebase = m + fn_off
             self.ok = True
             return
+
+    def _looks_sorted(self, functab, nfunc, probes=64):
+        """Быстрая проверка, что таблица функций отсортирована по смещению."""
+        step = max(1, nfunc // probes)
+        prev = -1
+        i = 0
+        while i < nfunc:
+            try:
+                cur = struct.unpack_from("<I", self.d, functab + i * 8)[0]
+            except struct.error:
+                return False
+            if cur < prev:
+                return False
+            prev = cur
+            i += step
+        return True
 
     def _entry(self, i):
         return struct.unpack_from("<I", self.d, self.functab + i * 8)[0]
@@ -541,6 +596,19 @@ def scan(data, arch, syms):
     return [Found(site, *site.locate(data, syms)) for site in SITES[arch]]
 
 
+def write_sidecar(path, record):
+    write_atomic_text(sidecar_path(path), json.dumps(record, indent=1))
+
+
+def write_atomic_text(path, text):
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
 def read_sidecar(path):
     try:
         with open(sidecar_path(path)) as f:
@@ -556,8 +624,9 @@ def apply_patch(path, data, arch, found, say, check_only):
             f"{f.site.id} @0x{f.offset:X}" for f in found if f.patched))
         return 0
 
-    record = {"version": 2, "arch": arch,
-              "format": detect_arch(data)[1], "sites": []}
+    record = {"version": 3, "arch": arch,
+              "format": detect_arch(data)[1],
+              "sha256_before": hashlib.sha256(data).hexdigest(), "sites": []}
     new_bytes = {}
     for site, off in todo:
         old = data[off:off + site.length]
@@ -574,12 +643,14 @@ def apply_patch(path, data, arch, found, say, check_only):
     buf = bytearray(data)
     for off, new in new_bytes.items():
         buf[off:off + len(new)] = new
+    record["sha256_after"] = hashlib.sha256(bytes(buf)).hexdigest()
 
-    # sidecar нужен для точного откатa на arm64, где обе инструкции перезаписываются
-    with open(sidecar_path(path), "w") as f:
-        json.dump(record, f, indent=1)
-
+    # Порядок важен: сначала подменяем бинарник, потом кладём sidecar. Если
+    # процесс убьют между шагами, останется пропатченный файл БЕЗ sidecar —
+    # откат тогда пойдёт вычислением (на x64 работает). Обратный порядок дал бы
+    # sidecar, описывающий патч, которого нет.
     write_atomic(path, buf)
+    write_sidecar(path, record)
     say(f"готово. новый sha256={sha256(path)[:16]}…")
     announce_signature(path, say)
     return 0
@@ -589,6 +660,9 @@ def undo_patch(path, data, arch, found, say):
     record = read_sidecar(path)
     buf = bytearray(data)
     done = []
+
+    if record and not sidecar_matches(record, data, say):
+        record = None
 
     if record and record.get("arch") == arch:
         for entry in record["sites"]:
@@ -628,6 +702,24 @@ def undo_patch(path, data, arch, found, say):
     say(f"готово, sha256={sha256(path)[:16]}…")
     announce_signature(path, say)
     return 0
+
+
+def sidecar_matches(record, data, say):
+    """Подходит ли sidecar к ЭТОМУ файлу.
+
+    Sidecar описывает конкретный бинарник по смещениям. Если agy обновился,
+    смещения съедут и старый sidecar укажет в чужие байты. Поэтому сверяем
+    sha256: не совпало — sidecar устарел, откат пойдёт вычислением.
+    """
+    expect = record.get("sha256_after")
+    if not expect:
+        return True                     # старый sidecar без хеша: доверяем байтам
+    actual = hashlib.sha256(data).hexdigest()
+    if actual == expect:
+        return True
+    say(f"sidecar устарел (файл {actual[:16]}…, sidecar {expect[:16]}…) — "
+        f"откат вычислением")
+    return False
 
 
 def announce_signature(path, say):
