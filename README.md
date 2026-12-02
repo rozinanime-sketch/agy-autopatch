@@ -422,13 +422,14 @@ The gates are not a discovery: the same thing was found independently by
 [QNIX-Dev/eligibility-antigravity-patcher](https://github.com/QNIX-Dev/eligibility-antigravity-patcher)
 (MIT) and [AvenCores/open-antigravity-patcher](https://github.com/AvenCores/open-antigravity-patcher)
 (GPL-3.0, forked by [Milordick](https://github.com/Milordick/open-antigravity-patcher)).
-The code here was written from the disassembly and does not overlap with their
-sources.
+Both also patch the IDE's `main.js`, and they were first to that file — credit
+there. The code here was written from the disassembly and does not overlap with
+their sources.
 
-What makes it different: both of those projects patch **once** — after an agy
-update you have to run the patcher manually again. Here autostart is configured
-(a systemd path unit on Linux, launchd `WatchPaths` on macOS) so the binary
-re-patches itself.
+What makes it different: those projects patch **once** — after an update you have
+to run the patcher manually again. Here autostart is configured (a systemd path
+unit on Linux, launchd `WatchPaths` on macOS) so both the CLI and the IDE
+re-patch themselves.
 
 If you want a TUI, account profiles and quota monitoring, take QNIX. If you want a
 patch you do not have to remember after every update, this repository.

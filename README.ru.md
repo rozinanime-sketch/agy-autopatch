@@ -409,11 +409,12 @@ sidecar примет только убедившись, что **все** зап
 [QNIX-Dev/eligibility-antigravity-patcher](https://github.com/QNIX-Dev/eligibility-antigravity-patcher)
 (MIT) и [AvenCores/open-antigravity-patcher](https://github.com/AvenCores/open-antigravity-patcher)
 (GPL-3.0, форк [Milordick](https://github.com/Milordick/open-antigravity-patcher)).
+Оба патчат ещё и `main.js` у IDE — к этому файлу они пришли первыми, честь им.
 Код здесь написан с дизассемблера и с их исходниками не пересекается.
 
-Чем отличается: у обоих проектов патч **разовый** — после обновления agy его надо
+Чем отличается: у обоих проектов патч **разовый** — после обновления его надо
 запускать заново вручную. Здесь настроен автопатч (systemd path-юнит на Linux,
-launchd `WatchPaths` на macOS), который перепатчивает бинарник сам.
+launchd `WatchPaths` на macOS), который перепатчивает и CLI, и IDE сам.
 
 Если вам нужен TUI, профили аккаунтов и мониторинг квоты — берите QNIX. Если нужен
 патч, который не надо вспоминать после каждого обновления, — этот репозиторий.
