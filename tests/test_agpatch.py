@@ -905,11 +905,15 @@ class TestIdeAllMode(Tmp):
         home = os.path.join(self.dir, "home")
         bindir = os.path.join(home, ".local", "bin")
         os.makedirs(bindir)
-        agy = os.path.join(bindir, "agy")
+        # на Windows autodetect ищет agy.exe — имя в тесте должно совпадать,
+        # иначе проверка «IDE нет, CLI патчится» падает не по делу
+        agy = os.path.join(bindir, "agy.exe" if os.name == "nt" else "agy")
         with open(agy, "wb") as f:
             f.write(synth.build_x64("elf"))
         os.chmod(agy, 0o755)
-        env = dict(os.environ, HOME=home, PATH=os.defpath)
+        # expanduser("~") на Windows читает USERPROFILE, а не HOME — иначе
+        # поддельный домашний каталог остался бы незамеченным
+        env = dict(os.environ, HOME=home, USERPROFILE=home, PATH=os.defpath)
         env.pop("XDG_CONFIG_HOME", None)
         r = subprocess.run(
             [sys.executable, os.path.join(ROOT, "agpatch.py"), "--all"],
