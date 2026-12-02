@@ -43,6 +43,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import time
 
 SIDECAR_SUFFIX = ".agpatch.json"
 
@@ -368,9 +369,12 @@ def _elf_text(data):
         shoff = struct.unpack_from("<I", data, 0x20)[0]
     else:
         shoff = struct.unpack_from("<Q", data, 0x28)[0]
-    shentsize = struct.unpack_from("<H", data, 0x3A)[0]
-    shnum = struct.unpack_from("<H", data, 0x3C)[0]
-    shstrndx = struct.unpack_from("<H", data, 0x3E)[0]
+    # хвост ELF-заголовка тоже разной длины: в ELF32 e_shentsize/e_shnum/
+    # e_shstrndx лежат по 0x2E/0x30/0x32, в ELF64 — по 0x3A/0x3C/0x3E
+    tail = 0x2E if ei_class == 1 else 0x3A
+    shentsize = struct.unpack_from("<H", data, tail)[0]
+    shnum = struct.unpack_from("<H", data, tail + 2)[0]
+    shstrndx = struct.unpack_from("<H", data, tail + 4)[0]
     # минимум 40 байт на запись в ELF32 и 64 в ELF64; проверяем, что таблица
     # целиком лежит внутри файла — иначе смещения поверят мусору
     min_size = 40 if ei_class == 1 else 64
@@ -378,7 +382,18 @@ def _elf_text(data):
         return None
     if shoff + shnum * shentsize > len(data):
         return None
-    strtab = struct.unpack_from("<Q", data, shoff + shstrndx * shentsize + 0x18)[0]
+    # У записи секции в ELF32 и ELF64 разные смещения и разрядность полей:
+    #            sh_addr  sh_offset  sh_size
+    #   ELF32       0x0C       0x10      0x14   (по 4 байта)
+    #   ELF64       0x10       0x18      0x20   (по 8 байт)
+    # Формат строки таблицы секций выбираем по классу, иначе у ELF32
+    # прочитались бы поля соседних записей — «правдоподобное» смещение,
+    # указывающее в середину файла.
+    if ei_class == 1:
+        fmt, addr_off, off_off, size_off = "<I", 0x0C, 0x10, 0x14
+    else:
+        fmt, addr_off, off_off, size_off = "<Q", 0x10, 0x18, 0x20
+    strtab = struct.unpack_from(fmt, data, shoff + shstrndx * shentsize + off_off)[0]
     if not (0 < strtab < len(data)):
         return None
     for k in range(shnum):
@@ -388,12 +403,12 @@ def _elf_text(data):
         if end < 0:
             continue
         if data[strtab + nameoff:end] == b".text":
-            # fileoff (0x18), а не addr (0x10): в файле секция лежит по смещению
-            off = struct.unpack_from("<Q", data, o + 0x18)[0]
-            size = struct.unpack_from("<Q", data, o + 0x20)[0]
-            if off + size > len(data):
+            # fileoff, а не addr: в файле секция лежит по смещению
+            off = struct.unpack_from(fmt, data, o + off_off)[0]
+            size = struct.unpack_from(fmt, data, o + size_off)[0]
+            if size == 0 or off + size > len(data):
                 return None
-            return (off, struct.unpack_from("<Q", data, o + 0x10)[0], size)
+            return (off, struct.unpack_from(fmt, data, o + addr_off)[0], size)
     return None
 
 
@@ -423,8 +438,15 @@ def _pe_text(data):
     for i in range(nsec):
         o = sec + i * 40
         if data[o:o + 8].rstrip(b"\0") == b".text":
+            # В заголовке секции два разных размера: VirtualSize (0x08) — сколько
+            # секция занимает в памяти, SizeOfRawData (0x10) — сколько байт ей
+            # отведено В ФАЙЛЕ. Для чтения файла нужен второй: он может быть
+            # меньше (хвост не хранится) или больше (выравнивание до FileAlignment).
             raw = struct.unpack_from("<I", data, o + 20)[0]
-            size = struct.unpack_from("<I", data, o + 8)[0]
+            size = struct.unpack_from("<I", data, o + 16)[0]
+            # Нулевой SizeOfRawData значит «в файле ничего не лежит» — код
+            # взять неоткуда. Обрезанный файл тоже не разбираем: иначе
+            # смещения указывали бы за конец данных.
             if size == 0 or raw + size > len(data):
                 return None
             return (raw, base + struct.unpack_from("<I", data, o + 12)[0], size)
@@ -434,6 +456,12 @@ def _pe_text(data):
 def _macho_text(data):
     if len(data) < 32:
         return None
+    # MH_MAGIC (0xfeedface) — 32-битный Mach-O, MH_MAGIC_64 (0xfeedfacf) —
+    # 64-битный. У них разные размеры команд сегмента и записей секций,
+    # поэтому разбирать 32-битный файл как 64-битный нельзя.
+    is64 = data[:4] == b"\xcf\xfa\xed\xfe"
+    seg_cmd, seg_head, sect_size = ((0x19, 72, 80) if is64
+                                    else (0x1, 56, 68))
     ncmds = struct.unpack_from("<I", data, 16)[0]
     if ncmds == 0 or ncmds > 4096:
         return None
@@ -445,16 +473,18 @@ def _macho_text(data):
         size = struct.unpack_from("<I", data, off + 4)[0]
         if size < 8 or off + size > len(data):
             return None
-        if cmd == 0x19:                                  # LC_SEGMENT_64
-            if size < 72:
+        if cmd == seg_cmd:                         # LC_SEGMENT / LC_SEGMENT_64
+            if size < seg_head:
                 return None
-            nsects = struct.unpack_from("<I", data, off + 64)[0]
-            if nsects > 512 or off + 72 + nsects * 80 > len(data):
+            nsects = struct.unpack_from("<I", data, off + seg_head - 8)[0]
+            if nsects > 512 or off + seg_head + nsects * sect_size > len(data):
                 return None
             for i in range(nsects):
-                o = off + 72 + i * 80
+                o = off + seg_head + i * sect_size
                 # нужна именно секция __text: у сегмента __TEXT fileoff другой
                 if data[o:o + 16].rstrip(b"\0") == b"__text":
+                    # sectname/segname (0x00, по 16 байт), addr 0x20 (8),
+                    # size 0x28 (8), offset 0x30 (4) — одинаково в обоих классах
                     foff = struct.unpack_from("<I", data, o + 48)[0]
                     size2 = struct.unpack_from("<Q", data, o + 40)[0]
                     if size2 == 0 or foff + size2 > len(data):
@@ -508,6 +538,13 @@ class GoSymbols:
             # Перепутанные поля дают правдоподобные на вид смещения, поэтому
             # проверяем и это, а не только попадание внутрь файла
             if not (0 < fn_off < pc_off):
+                continue
+            # textStart должен быть нулём: entryoff в functab отсчитываются от
+            # НАЧАЛА .text, и body() прибавляет к ним файловое смещение секции.
+            # Ненулевой textStart означал бы, что таблица ссылается на другую
+            # базу и все смещения уедут. У всех проверенных сборок (ELF/PE/
+            # Mach-O, x64/ARM64, 1.5.18 и 1.5.22) он равен нулю.
+            if struct.unpack_from("<Q", data, m + 24)[0] != 0:
                 continue
             # ptrSize=8 и minLC=1 (x86) или 4 (ARM64)
             ptr_size, min_lc = data[m + 7], data[m + 6]
@@ -676,6 +713,53 @@ def _temp_beside(path):
     return f"{path}.agpatch.{pid}.{seq}.tmp"
 
 
+class FileLock:
+    """Эксклюзивная блокировка рядом с бинарником.
+
+    Уникальные имена временных файлов спасают только от конфликта имён. Они не
+    спасают от такой последовательности: два процесса читают ОДИН исходный
+    файл, затем оба пишут свой результат — второй затирает первый, и sidecar
+    описывает уже не то, что лежит на диске. Такое реально случается, когда
+    автопатч срабатывает по таймеру и по path-юниту одновременно.
+
+    Блокировка берётся до чтения файла и держится до конца записи, иначе между
+    «прочитал и решил» и «записал» остаётся то же окно гонки.
+    """
+
+    def __init__(self, path, timeout=30.0):
+        self.path = path + ".agpatch.lock"
+        self.timeout = timeout
+        self.fh = None
+
+    def __enter__(self):
+        try:
+            import fcntl
+        except ImportError:
+            return self            # Windows: остаются уникальные tmp-имена
+        self.fh = open(self.path, "a+")
+        deadline = time.monotonic() + self.timeout
+        while True:
+            try:
+                fcntl.flock(self.fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return self
+            except OSError:
+                if time.monotonic() >= deadline:
+                    self.fh.close()
+                    self.fh = None
+                    raise SystemExit(f"не дождался блокировки {self.path}")
+                time.sleep(0.05)
+
+    def __exit__(self, *exc):
+        if self.fh:
+            try:
+                import fcntl
+                fcntl.flock(self.fh.fileno(), fcntl.LOCK_UN)
+            finally:
+                self.fh.close()
+                self.fh = None
+        return False
+
+
 def write_atomic(path, buf):
     tmp = _temp_beside(path)
     try:
@@ -764,11 +848,61 @@ def write_atomic_text(path, text):
 
 
 def read_sidecar(path):
+    """Прочитать sidecar, отбросив тот, который не выдерживает проверок.
+
+    Sidecar — это обычный JSON рядом с файлом: его может испортить прерванная
+    запись, ручная правка или чужой скрипт. А применяется он к исполняемому
+    файлу, поэтому мусор отсюда не должен доходить до записи байтов.
+    """
     try:
         with open(sidecar_path(path)) as f:
-            return json.load(f)
+            record = json.load(f)
     except (OSError, ValueError):
         return None
+    problem = _sidecar_problem(record)
+    if problem:
+        print(f"sidecar отвергнут: {problem}", file=sys.stderr)
+        return None
+    # pending не отбрасываем: там лежат исходные байты, без которых на ARM64
+    # откат невозможен. Доверие проверяется в sidecar_matches по байтам.
+    return record
+
+
+HEX_MAX = 64          # площадка не бывает длиннее 64 байт ни на одной платформе
+
+
+def _sidecar_problem(record):
+    """Почему sidecar нельзя применять (None — можно)."""
+    if not isinstance(record, dict):
+        return "не словарь"
+    sites = record.get("sites")
+    if not isinstance(sites, list):
+        return "sites не список"
+    seen = set()
+    for e in sites:
+        if not isinstance(e, dict):
+            return "запись не словарь"
+        sid, off = e.get("id"), e.get("offset")
+        if not isinstance(sid, str) or not isinstance(off, int) or isinstance(off, bool):
+            return "id/offset неверного типа"
+        if off < 0:
+            return f"{sid}: отрицательное смещение"
+        if off in seen:
+            # две записи на одно смещение: вторая перезапишет первую, и
+            # восстановленный файл не совпадёт ни с одной из версий
+            return f"{sid}: смещение 0x{off:X} повторяется"
+        seen.add(off)
+        try:
+            orig = bytes.fromhex(e.get("original", ""))
+            pat = bytes.fromhex(e.get("patched", ""))
+        except (TypeError, ValueError):
+            return f"{sid}: байты не в hex"
+        if not pat or len(orig) != len(pat):
+            # разная длина — запись за ожидаемые границы участка при откате
+            return f"{sid}: длины original ({len(orig)}) и patched ({len(pat)}) не совпадают"
+        if len(pat) > HEX_MAX:
+            return f"{sid}: площадка длиннее {HEX_MAX} байт"
+    return None
 
 
 def _carry_over_sites(path, data, arch, found, say):
@@ -843,11 +977,19 @@ def apply_patch(path, data, arch, found, say, check_only):
     digest = sha256(patched_bytes)
     record["sha256_after"] = digest
 
-    # Порядок важен: сначала подменяем бинарник, потом кладём sidecar. Если
-    # процесс убьют между шагами, останется пропатченный файл БЕЗ sidecar —
-    # откат тогда пойдёт вычислением (на x64 работает). Обратный порядок дал бы
-    # sidecar, описывающий патч, которого нет.
+    # Окно между подменой бинарника и записью sidecar закрываем намерением:
+    # sidecar с полем "pending" кладётся ДО записи файла. Если процесс убьют
+    # между шагами, следующий запуск увидит pending и не поверит ему как
+    # готовому описанию (read_sidecar такой sidecar отбрасывает), но исходные
+    # байты уже будут на диске — их хватит, чтобы снять патч вручную.
+    #
+    # Порядок «файл, затем sidecar» оставлен сознательно: если бы sidecar
+    # без pending лёг первым, он описывал бы патч, которого ещё нет, и
+    # sha256_after не совпал бы с файлом.
+    record["pending"] = True
+    write_sidecar(path, record)
     write_atomic(path, buf)
+    record.pop("pending")
     write_sidecar(path, record)
     say(f"готово. новый sha256={digest[:16]}…")
     announce_signature(path, say)
@@ -974,6 +1116,16 @@ def sidecar_matches(record, data, say):
         # после частичного откатa файл уже не совпадает с sha256_after, но
         # каждая оставшаяся запись проверяется по своим байтам в undo_patch
         return True
+    if record.get("pending"):
+        # Патч прервался между записью файла и финальным sidecar: sha256_after
+        # нет. Проверяем по байтам — если по всем смещениям лежит записанный
+        # патч, файл всё-таки успел замениться, и откатывать можно. Если нет,
+        # sidecar описывает патч, которого не случилось.
+        ok = all(bytes(data[e["offset"]:e["offset"] + len(bytes.fromhex(e["patched"]))])
+                 == bytes.fromhex(e["patched"]) for e in record.get("sites", []))
+        if not ok:
+            say("sidecar от прерванного патча не совпал с файлом — не доверяю")
+        return ok
     expect = record.get("sha256_after")
     if not expect:
         say("sidecar без контрольной суммы (старый формат) — не доверяю, "
@@ -997,12 +1149,17 @@ def notify(summary, body):
     """
     try:
         if sys.platform == "darwin":
-            # osascript принимает одну строку AppleScript; кавычки в тексте
-            # экранируем через json.dumps, он даёт валидный строковый литерал
+            # osascript принимает одну строку AppleScript. json.dumps даёт
+            # корректный строковый литерал (кавычки и обратные слэши
+            # экранируются), НО по умолчанию экранирует и не-ASCII в \uXXXX,
+            # а AppleScript такой escape не понимает — показал бы «а…»
+            # буквально. Поэтому ensure_ascii=False.
+            def lit(t):
+                return json.dumps(t, ensure_ascii=False)
             subprocess.run(["osascript", "-e",
-                            f"display notification {json.dumps(body)} "
+                            f"display notification {lit(body)} "
                             f'with title "agpatch" '
-                            f"subtitle {json.dumps(summary)}"],
+                            f"subtitle {lit(summary)}"],
                            capture_output=True, timeout=5)
             return
         if sys.platform.startswith("linux"):
@@ -1112,6 +1269,15 @@ def main():
     if not os.path.isfile(path):
         sys.exit(f"нет файла: {path}")
 
+    # Блокировка берётся ДО чтения: иначе два процесса могут прочитать один
+    # и тот же исходный файл, и второй запишет поверх первого
+    if args.status or args.check:
+        return _run(path, args)          # только чтение — блокировка не нужна
+    with FileLock(path):
+        return _run(path, args)
+
+
+def _run(path, args):
     with open(path, "rb") as f:
         data = f.read()
 
