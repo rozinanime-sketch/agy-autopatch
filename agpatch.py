@@ -280,6 +280,283 @@ class Found:
 
 
 # ══════════════════════════════════════════════════════════════════════════
+#  Antigravity IDE — другой продукт, другая проверка
+# ══════════════════════════════════════════════════════════════════════════
+# CLI и IDE устроены по-разному, и путать их нельзя:
+#
+#   * в CLI language server ВКОМПИЛИРОВАН в agy, поэтому проверка живёт в
+#     Go-функциях и патчится байтами (классы Site выше);
+#   * в IDE language server скачивается отдельно при первом запуске, а
+#     клиентский гейт висит в JavaScript — в `resources/app/out/main.js`.
+#
+# Там после `resetIsTierGCPTos(),` стоит проверка `this._<поле>.isGoogleInternal`:
+# «внутренний ли это сотрудник Google». Ветка для внутренних проходит без
+# проверки региона, внешняя уходит в выбор проекта и падает на eligibility.
+# Патч подставляет `true` — переменная длина, поэтому это не байтовая
+# площадка, а замена текста.
+#
+# Имена Go-функций здесь не помогут: файл не Go-бинарник, pclntab в нём нет.
+# Зато площадка нашлась независимо в двух других проектах (QNIX-Dev и
+# AvenCores) — то есть это реальная проверка, а не совпадение.
+
+IDE_SIDECAR_SUFFIX = ".agpatch.ide.json"
+
+IDE_STOCK = re.compile(
+    rb"(resetIsTierGCPTos\(\),)this\.[A-Za-z_$0-9]+\.isGoogleInternal")
+IDE_PATCHED = re.compile(rb"resetIsTierGCPTos\(\),true")
+
+# Куда движок VS Code складывает скомпилированный байткод. Без очистки IDE
+# возьмёт старый кэш и выполнит непропатченный код, хотя файл уже изменён.
+IDE_CACHE_SUBDIRS = (("CachedData",), ("Code Cache", "js"))
+
+
+def ide_cache_dirs():
+    """Каталоги кэша JS, которые надо сбросить после правки main.js."""
+    home = os.path.expanduser("~")
+    if os.name == "nt":
+        bases = [os.path.expandvars(p) for p in (
+            r"%USERPROFILE%\scoop\persist\antigravity-ide\data\user-data",
+            r"%APPDATA%\Antigravity IDE")]
+    elif sys.platform == "darwin":
+        bases = [os.path.join(home, "Library", "Application Support",
+                              "Antigravity IDE")]
+    else:
+        cfg = os.environ.get("XDG_CONFIG_HOME") or os.path.join(home, ".config")
+        bases = [os.path.join(cfg, "Antigravity IDE")]
+    dirs = []
+    for base in bases:
+        for parts in IDE_CACHE_SUBDIRS:
+            dirs.append(os.path.join(base, *parts))
+    return dirs
+
+
+def ide_autodetect(preferred=None):
+    """Путь к main.js установленной Antigravity IDE (или None).
+
+    Ищем по известным местам установки, а не обходом диска: полный поиск по
+    домашнему каталогу занимает минуты, а IDE либо стоит в стандартном месте,
+    либо её нет вовсе.
+    """
+    rel_dirs = (os.path.join("resources", "app", "out"),)
+    cands = [preferred]
+    if sys.platform == "darwin":
+        apps = ["/Applications", os.path.join(os.path.expanduser("~"),
+                                              "Applications")]
+        for a in apps:
+            cands.append(os.path.join(a, "Antigravity IDE.app",
+                                      "Contents", "Resources", "app", "out",
+                                      "main.js"))
+    elif os.name == "nt":
+        for root in (os.environ.get("LOCALAPPDATA"),
+                     os.environ.get("PROGRAMFILES"),
+                     os.environ.get("PROGRAMFILES(X86)")):
+            if not root:
+                continue
+            for name in ("antigravity-ide", "antigravity", "Antigravity IDE"):
+                cands.append(os.path.join(root, "Programs", name,
+                                          "resources", "app", "out", "main.js"))
+                cands.append(os.path.join(root, name,
+                                          "resources", "app", "out", "main.js"))
+    else:
+        for name in ("antigravity-ide", "Antigravity IDE", "antigravity"):
+            cands.append(os.path.join("/opt", name, "resources", "app", "out",
+                                      "main.js"))
+        cands.append(os.path.join(os.path.expanduser("~"), ".local", "share",
+                                  "antigravity-ide", "resources", "app", "out",
+                                  "main.js"))
+    for c in filter(None, cands):
+        if os.path.isfile(c):
+            return c
+    # запасной путь: каталоги вида /opt/*ntigravity* — установщик .deb/.rpm
+    # кладёт приложение под именем, которое может отличаться от ожидаемого
+    if sys.platform not in ("darwin",) and os.name != "nt":
+        for parent in ("/opt", "/usr/share", "/usr/lib", "/usr/local/share"):
+            try:
+                names = os.listdir(parent)
+            except OSError:
+                continue
+            for n in names:
+                if "ntigravity" not in n.lower():
+                    continue
+                for d in rel_dirs:
+                    c = os.path.join(parent, n, d, "main.js")
+                    if os.path.isfile(c):
+                        return c
+    return None
+
+
+def ide_state(data):
+    """'stock', 'patched' или 'unknown' — по содержимому main.js."""
+    stock = len(IDE_STOCK.findall(data))
+    patched = len(IDE_PATCHED.findall(data))
+    if stock and patched:
+        return "ambiguous"
+    if stock == 1:
+        return "stock"
+    if patched == 1:
+        return "patched"
+    return "unknown"
+
+
+def ide_sidecar_path(path):
+    return path + IDE_SIDECAR_SUFFIX
+
+
+def ide_sidecar_read(path):
+    """Запись об исходном тексте площадки; None, если её нет или она битая."""
+    try:
+        with open(ide_sidecar_path(path), "r", encoding="utf-8") as f:
+            rec = json.load(f)
+    except (OSError, ValueError, UnicodeDecodeError):
+        return None
+    if not isinstance(rec, dict):
+        return None
+    orig = rec.get("original")
+    if not isinstance(orig, str) or not orig.startswith("resetIsTierGCPTos(),"):
+        return None
+    if not isinstance(rec.get("sha256_after"), str):
+        return None
+    return rec
+
+
+def ide_sidecar_write(path, original, sha_before, sha_after):
+    rec = {"kind": "ide", "original": original,
+           "sha256_before": sha_before, "sha256_after": sha_after}
+    write_atomic_text(ide_sidecar_path(path),
+                      json.dumps(rec, ensure_ascii=False, indent=1) + "\n")
+
+
+def ide_apply(path, data, say):
+    """Патч IDE. Возвращает код выхода."""
+    state = ide_state(data)
+    if state == "patched":
+        say("IDE: уже пропатчен")
+        return 0
+    if state == "ambiguous":
+        say("IDE: в main.js одновременно стоковая и пропатченная проверка — "
+            "файл изменён чем-то ещё, не трогаю", file=sys.stderr)
+        return 1
+    if state != "stock":
+        msg = ("IDE: проверка isGoogleInternal не найдена — версия изменилась, "
+               "нужна новая сигнатура (см. README). Файл не изменён.")
+        say(msg, file=sys.stderr)
+        return 1
+
+    m = IDE_STOCK.search(data)
+    original = data[m.start():m.end()].decode("utf-8")
+    patched = IDE_STOCK.sub(rb"\1true", data, count=1)
+    if len(patched) != len(data) - (len(original) - len(b"resetIsTierGCPTos(),true")):
+        say("IDE: неожиданная длина результата — отмена", file=sys.stderr)
+        return 1
+
+    sha_before = sha256(data)
+    write_atomic(path, patched)
+    ide_sidecar_write(path, original, sha_before, sha256(patched))
+    # порядок важен: сначала подписываем, потом чистим кэш — иначе IDE
+    # успеет скомпилировать старый файл, пока подпись ещё не готова
+    s = resign_ide_macos(path)
+    cleared = ide_clear_cache(say)
+    say(f"IDE: проверка isGoogleInternal → true @0x{m.start():X}")
+    if s:
+        say(f"IDE: {s}")
+    if cleared:
+        say(f"IDE: сброшено кэшей JS: {cleared}")
+    say("IDE: перезапустите Antigravity IDE")
+    return 0
+
+
+def ide_restore(path, data, say):
+    """Снять патч IDE. Возвращает код выхода."""
+    state = ide_state(data)
+    if state == "stock":
+        say("IDE: не пропатчен — откатывать нечего")
+        return 0
+    if state != "patched":
+        say("IDE: состояние непонятно — ни стоковой, ни патченной проверки нет",
+            file=sys.stderr)
+        return 1
+
+    rec = ide_sidecar_read(path)
+    if not rec:
+        # Вычислить исходный текст неоткуда: имя поля isGoogleInternal
+        # потеряно при замене, а угадывать его — значит записать в файл
+        # нерабочий JavaScript.
+        say("IDE: нет записи об исходном тексте (" +
+            os.path.basename(ide_sidecar_path(path)) + ") — откат невозможен "
+            "без переустановки IDE", file=sys.stderr)
+        return 1
+    original = rec["original"].encode("utf-8")
+    restored = IDE_PATCHED.sub(lambda _m: original, data, count=1)
+    if restored == data:
+        say("IDE: патченная проверка не найдена — файл не изменён",
+            file=sys.stderr)
+        return 1
+    write_atomic(path, restored)
+    try:
+        os.unlink(ide_sidecar_path(path))
+    except OSError:
+        pass
+    s = resign_ide_macos(path)
+    ide_clear_cache(say)
+    say("IDE: патч снят")
+    if s:
+        say(f"IDE: {s}")
+    return 0
+
+
+def ide_clear_cache(say=None):
+    """Удаляет кэш скомпилированного JS. Возвращает число удалённых каталогов."""
+    n = 0
+    for d in ide_cache_dirs():
+        if not os.path.isdir(d):
+            continue
+        try:
+            shutil.rmtree(d)
+            n += 1
+        except OSError as e:
+            if say:
+                say(f"IDE: не удалось очистить кэш {d}: {e}")
+    return n
+
+
+def _ide_bundle(path):
+    """Путь к .app-бандлу, внутри которого лежит main.js (macOS), иначе None."""
+    if sys.platform != "darwin":
+        return None
+    cur = os.path.abspath(path)
+    while cur and cur != "/":
+        if cur.endswith(".app"):
+            return cur
+        cur = os.path.dirname(cur)
+    return None
+
+
+def resign_ide_macos(path):
+    """Правка main.js ломает подпись бандла — на Apple Silicon он не запустится."""
+    if sys.platform != "darwin":
+        return None
+    bundle = _ide_bundle(path)
+    if not bundle:
+        return None
+    try:
+        r = _spawn(["codesign", "--force", "--deep", "--sign", "-", bundle],
+                   text=True)
+        return ("бандл подписан ad-hoc" if r.returncode == 0
+                else f"codesign: {r.stderr.strip()[:120]}")
+    except FileNotFoundError:
+        return "codesign не найден — подпишите бандл вручную"
+
+
+def ide_status_line(path, data):
+    labels = {"stock": "IDE НЕ пропатчен",
+              "patched": "IDE: патч на месте",
+              "ambiguous": "IDE: смешанное состояние",
+              "unknown": "IDE: сигнатура не найдена (новая версия?)"}
+    size = len(data) / (1024.0 * 1024.0)
+    return f"{labels[ide_state(data)]}: {path} ({size:.0f} МБ)"
+
+
+# ══════════════════════════════════════════════════════════════════════════
 #  Формат файла и таблица символов Go
 # ══════════════════════════════════════════════════════════════════════════
 
@@ -1333,10 +1610,16 @@ def _force_utf8_console():
 def main():
     _force_utf8_console()
     ap = argparse.ArgumentParser(
-        description="Патч клиентских проверок региона в Antigravity CLI (agy). "
-                    "Linux/macOS/Windows, x86-64 и ARM64.")
+        description="Патч клиентских проверок региона в Antigravity: CLI (agy, "
+                    "Go-бинарник) и IDE (main.js). Linux/macOS/Windows, "
+                    "x86-64 и ARM64.")
     ap.add_argument("path", nargs="?",
-                    help="путь к бинарнику agy (по умолчанию ищется автоматически)")
+                    help="путь к бинарнику agy или к main.js IDE "
+                         "(по умолчанию ищутся автоматически)")
+    ap.add_argument("--ide", action="store_true",
+                    help="работать с Antigravity IDE вместо CLI")
+    ap.add_argument("--all", action="store_true",
+                    help="CLI и IDE сразу")
     ap.add_argument("--check", action="store_true", help="только показать состояние")
     ap.add_argument("--restore", action="store_true", help="снять патч")
     ap.add_argument("--quiet", action="store_true",
@@ -1347,6 +1630,8 @@ def main():
                     help="не показывать уведомление при неудаче")
     ap.add_argument("--print-path", action="store_true",
                     help="напечатать найденный бинарник и выйти (для установщика)")
+    ap.add_argument("--print-ide-path", action="store_true",
+                    help="напечатать main.js IDE и выйти (пусто, если IDE нет)")
     args = ap.parse_args()
 
     if args.print_path:
@@ -1355,7 +1640,40 @@ def main():
         print(os.path.abspath(os.path.expanduser(args.path or autodetect())))
         return 0
 
-    path = os.path.abspath(os.path.expanduser(args.path or autodetect()))
+    if args.print_ide_path:
+        found = ide_autodetect(args.path)
+        print(os.path.abspath(found) if found else "")
+        return 0 if found else 1
+
+    # --all обрабатывает оба продукта и возвращает худший код: иначе
+    # сломанный IDE скрылся бы за успехом CLI. Позиционный путь при этом
+    # запрещён: он бессмыслен, когда продуктов два — и раньше уходил в оба,
+    # из-за чего main.js пытались разобрать как ELF.
+    if args.all:
+        if args.path:
+            ap.error("с --all путь не указывается: CLI и IDE ищутся сами "
+                     "(для одного продукта используйте путь без --all)")
+        rc = 0
+        for one in (_run_cli_for, _run_ide_for):
+            rc = max(rc, one(args))
+        return rc
+
+    if args.ide:
+        return _run_ide_for(args)
+    return _run_cli_for(args)
+
+
+def _cli_target(args):
+    return os.path.abspath(os.path.expanduser(args.path or autodetect()))
+
+
+def _ide_target(args):
+    found = ide_autodetect(args.path)
+    return os.path.abspath(found) if found else None
+
+
+def _run_cli_for(args):
+    path = _cli_target(args)
     if not os.path.isfile(path):
         sys.exit(f"нет файла: {path}")
 
@@ -1365,6 +1683,38 @@ def main():
         return _run(path, args)          # только чтение — блокировка не нужна
     with FileLock(path):
         return _run(path, args)
+
+
+def _run_ide_for(args):
+    path = _ide_target(args)
+    if not path:
+        msg = ("Antigravity IDE не найдена. Если она установлена нестандартно, "
+               "укажите путь к main.js: agpatch --ide /путь/resources/app/out/main.js")
+        # IDE нет — для --all это норма, а не ошибка: у большинства стоит
+        # только CLI. Код возврата не должен зависеть от --quiet: молчание
+        # влияет на вывод, а не на смысл результата.
+        if args.all:
+            return 0
+        print(msg, file=sys.stderr)
+        return 1
+    with open(path, "rb") as f:
+        data = f.read()
+    say = (lambda *x: None) if args.quiet else print
+    if args.status:
+        print(ide_status_line(path, data))
+        return 0
+    if args.check:
+        say(f"файл:    {path}")
+        say(f"размер:  {len(data)} байт")
+        say(f"sha256:  {sha256(data)[:16]}…")
+        say(f"состояние: {ide_state(data)}")
+        return 0 if ide_state(data) == "patched" else 0
+    if args.restore:
+        return ide_restore(path, data, say)
+    with FileLock(path):
+        with open(path, "rb") as f:
+            data = f.read()
+        return ide_apply(path, data, say)
 
 
 def _run(path, args):

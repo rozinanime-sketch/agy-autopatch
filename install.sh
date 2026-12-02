@@ -84,6 +84,15 @@ say "установлен патчер: $PATCHER"
 AGY_PATH=$("$PATCHER" --print-path) || die "не удалось определить путь к agy"
 say "бинарник agy: $AGY_PATH"
 
+# Antigravity IDE — отдельный продукт с собственной проверкой в JavaScript.
+# Если IDE не установлена, это не ошибка: юнит просто не будет за ней следить.
+IDE_PATH=$("$PATCHER" --print-ide-path 2>/dev/null || true)
+if [ -n "$IDE_PATH" ]; then
+    say "Antigravity IDE: $IDE_PATH"
+else
+    say "Antigravity IDE не найдена — патчится только CLI"
+fi
+
 # Проверяем, что патчер видит бинарник и находит обе площадки.
 if ! "$PATCHER" --check; then
     say ""
@@ -116,20 +125,26 @@ Documentation=file:$PATCHER
 
 [Service]
 Type=oneshot
-ExecStart=$PATCHER --quiet
+ExecStart=$PATCHER --all --quiet
 Nice=10
 IOSchedulingClass=idle
 
 [Install]
 WantedBy=default.target
 EOF
+        IDE_WATCH=""
+        if [ -n "$IDE_PATH" ]; then
+            IDE_WATCH="PathChanged=$IDE_PATH
+PathModified=$IDE_PATH"
+        fi
         cat > "$SYSTEMD/agpatch.path" <<EOF
 [Unit]
-Description=Следить за обновлением бинарника agy и перепатчивать
+Description=Следить за обновлением agy и Antigravity IDE
 
 [Path]
 PathChanged=$AGY_PATH
 PathModified=$AGY_PATH
+$IDE_WATCH
 Unit=agpatch.service
 
 [Install]
@@ -147,6 +162,10 @@ EOF
         # WatchPaths срабатывает на изменение бинарника, RunAtLoad — при входе.
         # StartInterval не нужен по той же причине, что и таймер в systemd.
         mkdir -p "$LAUNCHD"
+        IDE_WATCH_PLIST=""
+        if [ -n "$IDE_PATH" ]; then
+            IDE_WATCH_PLIST="<string>$IDE_PATH</string>"
+        fi
         cat > "$LAUNCHD/$LABEL.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -156,7 +175,7 @@ EOF
     <key>ProgramArguments</key>
     <array><string>$PATCHER</string><string>--quiet</string></array>
     <key>WatchPaths</key>
-    <array><string>$AGY_PATH</string></array>
+    <array><string>$AGY_PATH</string>$IDE_WATCH_PLIST</array>
     <key>RunAtLoad</key><true/>
     <key>StandardErrorPath</key><string>$HOME/Library/Logs/agpatch.log</string>
 </dict>
@@ -172,7 +191,7 @@ EOF
         # кладём .cmd-обёртку, которая вызывает тот же патчер через python.
         cat > "$BIN/agpatch.cmd" <<EOF
 @echo off
-python "$(cygpath -w "$PATCHER")" --quiet %*
+python "$(cygpath -w "$PATCHER")" --all --quiet %*
 EOF
         WRAP=$(cygpath -w "$BIN/agpatch.cmd")
         # ONLOGON — при входе пользователя; HOURLY — страховка, потому что

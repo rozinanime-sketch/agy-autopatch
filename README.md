@@ -108,7 +108,9 @@ up too).
 ## Manual use
 
 ```sh
-agpatch                 # patch (the path is detected automatically)
+agpatch                 # patch the CLI (the path is detected automatically)
+agpatch --all           # CLI and the IDE, if installed
+agpatch --ide           # the IDE only
 agpatch --check         # report the state only
 agpatch --restore       # remove the patch
 agpatch /path/to/agy    # point at a specific binary
@@ -130,11 +132,63 @@ $ agpatch --status
 patched: /home/user/.local/bin/agy (x64, 272 MB) · autostart enabled (systemd)
 ```
 
+## Two products, two different checks
+
+Antigravity comes as two separate programs, and they are patched differently:
+
+| | CLI (`agy`) | Antigravity IDE |
+|---|---|---|
+| what it is | a single Go binary | an Electron app (VS Code fork) |
+| where the check lives | Go functions **inside** the binary | JavaScript in `resources/app/out/main.js` |
+| what the patch does | edits machine code | replaces a JS expression with `true` |
+| language server | compiled in | downloaded on first launch |
+
+The IDE's check sits after `resetIsTierGCPTos(),`:
+
+```js
+resetIsTierGCPTos(),this._productService.isGoogleInternal){ ... }
+```
+
+`isGoogleInternal` is "is this a Google employee". The internal branch skips the
+region check; the external one goes to the project picker and dies on
+eligibility. The patch makes the condition `true`:
+
+```js
+resetIsTierGCPTos(),true){ ... }
+```
+
+The field name is minified and changes between builds, so the pattern matches any
+`this._<anything>.isGoogleInternal`, not a fixed string. That exact expression was
+found independently by two other projects (QNIX-Dev and AvenCores) — it is a real
+gate, not a coincidence.
+
+This check is **not** in the IDE's main binary: `antigravity-ide` (190 MB) contains
+`PersonalAuthValidator` zero times, and no `language_server` file ships in the
+archive at all. Patching the binary would change nothing.
+
+`--all` patches both; if the IDE is not installed, that is not an error — most
+people only have the CLI. The IDE patch keeps a sidecar with the original
+expression, because the minified field name cannot be recovered by computation
+once it has been replaced.
+
+After patching the IDE, restart it: it caches compiled JavaScript, and the
+patcher drops `CachedData` and `Code Cache/js` so the old code is not replayed.
+
+On macOS the edited `main.js` breaks the app bundle signature, so the patcher
+re-signs the bundle (`codesign --force --deep --sign -`).
+
+None of this makes Gemini work without a VPN — that refusal is server-side, for
+both products.
+
 ## Where the binary lives
 
 The patcher finds it itself: `agy` in `PATH`, then `~/.local/bin`, `~/bin`,
 `/usr/local/bin`, `/opt/homebrew/bin`, `/usr/bin`, `~/.gemini/bin`.
 On Windows — `%LOCALAPPDATA%\Programs\antigravity-cli` and neighbouring paths.
+
+For the IDE it looks for `resources/app/out/main.js` under `/opt`, `/usr/share`,
+`~/.local/share`, `~/Applications`, `/Applications` (macOS) and the corresponding
+Windows roots — known locations only, never a full disk walk.
 
 Important: since 1.x the language server is **compiled into `agy` itself** —
 there is no separate `language_server` file on Linux, so a single file is patched.

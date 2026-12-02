@@ -36,6 +36,21 @@ def quiet(*_a, **_k):
     """Заглушка вместо печати: тестам важен результат, не отчёт."""
 
 
+def rb(path):
+    """Прочитать файл целиком, закрыв дескриптор.
+
+    Без этого каждый такой вызов оставлял открытый файл: unittest печатал
+    десятки ResourceWarning, и настоящие проблемы в выводе терялись.
+    """
+    with open(path, "rb") as f:
+        return f.read()
+
+
+def wb(path, data):
+    with open(path, "wb") as f:
+        f.write(data)
+
+
 class Tmp(unittest.TestCase):
     """Общая основа: временный каталог на каждый тест."""
 
@@ -317,13 +332,13 @@ class TestPatchRestore(Tmp):
 
         found = ap.scan(data, arch, ap.GoSymbols(data))
         self.assertEqual(ap.apply_patch(path, data, arch, found, quiet, False), 0)
-        patched = open(path, "rb").read()
+        patched = rb(path)
         self.assertNotEqual(hashlib.sha256(patched).hexdigest(), before)
         self.assertTrue(os.path.exists(ap.sidecar_path(path)))
 
         found2 = ap.scan(patched, arch, ap.GoSymbols(patched))
         self.assertEqual(ap.undo_patch(path, patched, arch, found2, quiet), 0)
-        after = hashlib.sha256(open(path, "rb").read()).hexdigest()
+        after = hashlib.sha256(rb(path)).hexdigest()
         self.assertEqual(after, before, "откат обязан вернуть файл байт в байт")
 
     def test_x64_elf(self):
@@ -346,18 +361,18 @@ class TestPatchRestore(Tmp):
         path = self.write("agy", data)
         found = ap.scan(data, "x64", ap.GoSymbols(data))
         ap.apply_patch(path, data, "x64", found, quiet, False)
-        once = open(path, "rb").read()
+        once = rb(path)
 
         found2 = ap.scan(once, "x64", ap.GoSymbols(once))
         self.assertEqual(ap.apply_patch(path, once, "x64", found2, quiet, False), 0)
-        self.assertEqual(open(path, "rb").read(), once)
+        self.assertEqual(rb(path), once)
 
     def test_check_mode_does_not_touch_file(self):
         data = synth.build_x64("elf")
         path = self.write("agy", data)
         found = ap.scan(data, "x64", ap.GoSymbols(data))
         ap.apply_patch(path, data, "x64", found, quiet, True)
-        self.assertEqual(open(path, "rb").read(), data)
+        self.assertEqual(rb(path), data)
         self.assertFalse(os.path.exists(ap.sidecar_path(path)))
 
     def test_registers_are_preserved_per_site(self):
@@ -403,12 +418,12 @@ class TestSidecar(Tmp):
         path = self.write("agy", data)
         found = ap.scan(data, "x64", ap.GoSymbols(data))
         ap.apply_patch(path, data, "x64", found, quiet, False)
-        return path, open(path, "rb").read()
+        return path, rb(path)
 
     def _reject(self, mutate):
         """Записать испорченный sidecar и проверить, что он отвергнут."""
         path, data = self._patched()
-        record = json.load(open(ap.sidecar_path(path)))
+        record = json.loads(rb(ap.sidecar_path(path)))
         mutate(record)
         with open(ap.sidecar_path(path), "w") as f:
             json.dump(record, f)
@@ -462,16 +477,16 @@ class TestSidecar(Tmp):
     def test_stale_sidecar_is_not_trusted(self):
         # Файл заменили обновлением agy, sidecar остался старый
         path, _ = self._patched()
-        newer = open(path, "rb").read() + b"\0" * 64      # как новая версия agy
+        newer = rb(path) + b"\0" * 64      # как новая версия agy
         self.write("agy", newer)
-        data = open(path, "rb").read()
+        data = rb(path)
         record = ap.read_sidecar(path)
         self.assertFalse(ap.sidecar_matches(record, data, quiet))
 
     def test_pending_sidecar_with_matching_bytes_is_trusted(self):
         # Прерванный патч: pending остался, но байты в файле на месте
         path, data = self._patched()
-        record = json.load(open(ap.sidecar_path(path)))
+        record = json.loads(rb(ap.sidecar_path(path)))
         record["pending"] = True
         del record["sha256_after"]
         self.assertTrue(ap.sidecar_matches(record, data, quiet))
@@ -479,7 +494,7 @@ class TestSidecar(Tmp):
     def test_pending_sidecar_with_wrong_bytes_is_rejected(self):
         # pending, а файл не пропатчен — доверять нельзя
         path, _ = self._patched()
-        record = json.load(open(ap.sidecar_path(path)))
+        record = json.loads(rb(ap.sidecar_path(path)))
         record["pending"] = True
         del record["sha256_after"]
         clean = synth.build_x64("elf")
@@ -487,7 +502,7 @@ class TestSidecar(Tmp):
 
     def test_sidecar_without_hash_rejected(self):
         path, data = self._patched()
-        record = json.load(open(ap.sidecar_path(path)))
+        record = json.loads(rb(ap.sidecar_path(path)))
         del record["sha256_after"]
         self.assertFalse(ap.sidecar_matches(record, data, quiet))
 
@@ -498,9 +513,9 @@ class TestSidecar(Tmp):
         path = self.write("agy", data)
         found = ap.scan(data, "arm64", ap.GoSymbols(data))
         ap.apply_patch(path, data, "arm64", found, quiet, False)
-        patched = open(path, "rb").read()
+        patched = rb(path)
 
-        record = json.load(open(ap.sidecar_path(path)))
+        record = json.loads(rb(ap.sidecar_path(path)))
         ap.keep_sidecar_for_rest(path, record, ["arm64_a1"])
         kept = ap.read_sidecar(path)
         self.assertIsNotNone(kept)
@@ -513,14 +528,14 @@ class TestSidecar(Tmp):
         path = self.write("agy", data)
         found = ap.scan(data, "arm64", ap.GoSymbols(data))
         ap.apply_patch(path, data, "arm64", found, quiet, False)
-        first = json.load(open(ap.sidecar_path(path)))
+        first = json.loads(rb(ap.sidecar_path(path)))
         self.assertEqual(len(first["sites"]), 2)
 
         # патчим ещё раз: обе уже пропатчены, записи должны сохраниться
-        patched = open(path, "rb").read()
+        patched = rb(path)
         found2 = ap.scan(patched, "arm64", ap.GoSymbols(patched))
         ap.apply_patch(path, patched, "arm64", found2, quiet, False)
-        second = json.load(open(ap.sidecar_path(path)))
+        second = json.loads(rb(ap.sidecar_path(path)))
         self.assertEqual(len(second["sites"]), 2)
         self.assertEqual(second["sha256_before"], first["sha256_before"])
 
@@ -545,7 +560,7 @@ class TestOldPython(unittest.TestCase):
         self.assertEqual(ap.hexsp(data), want)
 
     def test_no_capture_output_in_source(self):
-        src = open(ap.__file__, encoding="utf-8").read()
+        src = rb(ap.__file__).decode("utf-8")
         code = "\n".join(l.split("#")[0] for l in src.splitlines())
         self.assertNotIn("capture_output=", code,
                          "capture_output требует Python 3.7+, есть _spawn()")
@@ -553,7 +568,7 @@ class TestOldPython(unittest.TestCase):
     def test_no_bytes_hex_separator(self):
         # Ищем именно ВЫЗОВЫ .hex(...) с аргументом, а не упоминания
         # в докстрингах: разбор через AST, иначе тест ловит сам себя.
-        tree = __import__("ast").parse(open(ap.__file__, encoding="utf-8").read())
+        tree = __import__("ast").parse(rb(ap.__file__).decode("utf-8"))
         for node in __import__("ast").walk(tree):
             if (isinstance(node, __import__("ast").Call)
                     and isinstance(node.func, __import__("ast").Attribute)
@@ -582,7 +597,7 @@ class TestSubprocessWrappers(unittest.TestCase):
     def test_status_line_does_not_raise(self):
         data = synth.build_x64("elf")
         path = os.path.join(tempfile.mkdtemp(), "agy")
-        open(path, "wb").write(data)
+        wb(path, data)
         arch, _fmt = ap.detect_arch(data)
         found = ap.scan(data, arch, ap.GoSymbols(data))
         self.assertIsInstance(ap.status_line(path, data, arch, found,
@@ -601,7 +616,7 @@ class TestConcurrency(Tmp):
         codes = [p.wait(timeout=120) for p in procs]
         self.assertEqual(codes, [0] * 4)
 
-        patched = open(path, "rb").read()
+        patched = rb(path)
         record = ap.read_sidecar(path)
         self.assertIsNotNone(record)
         self.assertEqual(ap.sha256(patched), record["sha256_after"])
@@ -649,7 +664,7 @@ class TestCli(Tmp):
         r = self._run(path, "--check", "--no-notify")
         self.assertEqual(r.returncode, 1)
         self.assertIn("не найдены", r.stderr)
-        self.assertEqual(open(path, "rb").read(), broken)
+        self.assertEqual(rb(path), broken)
 
     def test_kyrillic_output_survives_a_cp1252_console(self):
         # Windows по умолчанию отдаёт cp1252, и print с кириллицей падал
@@ -673,5 +688,213 @@ class TestCli(Tmp):
         self.assertIn("патч на месте", r.stdout)
 
 
+
+# ══════════════════════════════════════════════════════════════════════════
+#  Antigravity IDE: гейт в JavaScript, а не в Go-бинарнике
+# ══════════════════════════════════════════════════════════════════════════
+# Байты для этих тестов скопированы из настоящего main.js IDE 2.9.0
+# (13 МБ, площадка @0xBF13CB) — синтетика воспроизводит окружение вокруг
+# проверки, а не выдумывает его.
+
+IDE_BEFORE = (
+    'this._authActor.send({type:t.isGcpTos?"GCP_SIGN_IN":"SIGN_IN"}),'
+    'this._cloudCodeMainService.resetIsTierGCPTos(),'
+    'this._productService.isGoogleInternal){try{await this._cloudCodeMainService'
+    '.loadCodeAssist(t)').encode("utf-8")
+
+IDE_TAIL = (
+    '}else{const g=this._windowsMainService.getFocusedWindow();'
+    'this._authActor.send({type:"SHOW_PROJECT_PICKER"})}'
+).encode("utf-8")
+
+
+def ide_main_js(gate=None):
+    """main.js в миниатюре: тот же вызов, та же проверка, тот же else."""
+    if gate is None:
+        gate = b'this._productService.isGoogleInternal'
+    return (IDE_BEFORE + gate + IDE_TAIL)
+
+
+class TestIdeState(unittest.TestCase):
+
+    def test_stock(self):
+        self.assertEqual(ap.ide_state(ide_main_js()), "stock")
+
+    def test_patched(self):
+        d = ide_main_js().replace(b"this._productService.isGoogleInternal",
+                                 b"true", 1)
+        self.assertEqual(ap.ide_state(d), "patched")
+
+    def test_unknown_when_gate_absent(self):
+        self.assertEqual(ap.ide_state(b"var x=1;"), "unknown")
+
+    def test_ambiguous_when_both(self):
+        d = ide_main_js()
+        d = d + ide_main_js()
+        d = d.replace(b"this._productService.isGoogleInternal", b"true", 1)
+        self.assertEqual(ap.ide_state(d), "ambiguous")
+
+    def test_other_internal_fields_match(self):
+        """Имя поля минифицируется — площадка не должна зависеть от него."""
+        for name in (b"this._a.isGoogleInternal",
+                     b"this._environmentMainService.isGoogleInternal",
+                     b"this.$x1.isGoogleInternal"):
+            self.assertEqual(ap.ide_state(ide_main_js(name)), "stock")
+
+
+class TestIdePatchRestore(Tmp):
+
+    def test_patch_then_restore_is_byte_exact(self):
+        original = ide_main_js()
+        path = self.write("main.js", original)
+        self.assertEqual(ap.ide_apply(path, original, quiet), 0)
+        with open(path, "rb") as f:
+            patched = f.read()
+        self.assertEqual(ap.ide_state(patched), "patched")
+        self.assertEqual(len(patched), len(original) - len(
+            b"this._productService.isGoogleInternal") + len(b"true"))
+        self.assertEqual(ap.ide_restore(path, patched, quiet), 0)
+        with open(path, "rb") as f:
+            self.assertEqual(f.read(), original)
+
+    def test_patch_is_idempotent(self):
+        d = ide_main_js()
+        path = self.write("main.js", d)
+        self.assertEqual(ap.ide_apply(path, d, quiet), 0)
+        with open(path, "rb") as f:
+            once = f.read()
+        self.assertEqual(ap.ide_apply(path, once, quiet), 0)
+        with open(path, "rb") as f:
+            self.assertEqual(f.read(), once)
+
+    def test_restore_without_sidecar_refuses(self):
+        """Без записи исходного текста откат невозможен — и не должен врать."""
+        d = ide_main_js()
+        path = self.write("main.js", d)
+        ap.ide_apply(path, d, quiet)
+        os.unlink(ap.ide_sidecar_path(path))
+        with open(path, "rb") as f:
+            patched = f.read()
+        self.assertEqual(ap.ide_restore(path, patched, quiet), 1)
+        with open(path, "rb") as f:
+            self.assertEqual(f.read(), patched)   # файл не тронут
+
+    def test_restore_on_stock_says_nothing_to_do(self):
+        d = ide_main_js()
+        path = self.write("main.js", d)
+        self.assertEqual(ap.ide_restore(path, d, quiet), 0)
+
+    def test_signature_missing_leaves_file_untouched(self):
+        d = b"var x = 1;\n"
+        path = self.write("main.js", d)
+        self.assertEqual(ap.ide_apply(path, d, quiet), 1)
+        with open(path, "rb") as f:
+            self.assertEqual(f.read(), d)
+
+    def test_ambiguous_refuses(self):
+        d = ide_main_js() + ide_main_js()
+        d = d.replace(b"this._productService.isGoogleInternal", b"true", 1)
+        path = self.write("main.js", d)
+        self.assertEqual(ap.ide_apply(path, d, quiet), 1)
+        with open(path, "rb") as f:
+            self.assertEqual(f.read(), d)
+
+    def test_sidecar_records_original_and_hashes(self):
+        d = ide_main_js()
+        path = self.write("main.js", d)
+        ap.ide_apply(path, d, quiet)
+        rec = ap.ide_sidecar_read(path)
+        self.assertIsNotNone(rec)
+        self.assertIn("isGoogleInternal", rec["original"])
+        self.assertEqual(rec["sha256_before"],
+                         hashlib.sha256(d).hexdigest())
+
+    def test_broken_sidecar_is_ignored(self):
+        d = ide_main_js()
+        path = self.write("main.js", d)
+        ap.ide_apply(path, d, quiet)
+        with open(ap.ide_sidecar_path(path), "w", encoding="utf-8") as f:
+            f.write("{не json")
+        self.assertIsNone(ap.ide_sidecar_read(path))
+
+
+class TestIdeAutodetect(Tmp):
+
+    def test_finds_main_js_in_opt_layout(self):
+        """Установка .deb/.rpm: /opt/<что-то ntigravity>/resources/app/out."""
+        root = os.path.join(self.dir, "opt")
+        out = os.path.join(root, "antigravity-ide", "resources", "app", "out")
+        os.makedirs(out)
+        target = os.path.join(out, "main.js")
+        with open(target, "wb") as f:
+            f.write(ide_main_js())
+        real = ap.ide_autodetect.__globals__["os"]
+        saved = real.listdir
+        real.listdir = lambda p: (os.listdir(p) if p == "/opt"
+                                  else saved(p))
+        try:
+            found = ap.ide_autodetect.__globals__["ide_autodetect"](
+                target)
+        finally:
+            real.listdir = saved
+        self.assertEqual(found, target)
+
+    def test_returns_none_when_absent(self):
+        self.assertIsNone(ap.ide_autodetect("/nonexistent/main.js"))
+
+
+class TestIdeCli(Tmp):
+
+    def _run(self, *args):
+        return subprocess.run([sys.executable, os.path.join(ROOT, "agpatch.py")]
+                              + list(args), stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, universal_newlines=True,
+                              encoding="utf-8", errors="replace")
+
+    def test_check_reports_state(self):
+        path = self.write("main.js", ide_main_js())
+        r = self._run("--ide", "--check", path)
+        self.assertEqual(r.returncode, 0)
+        self.assertIn("stock", r.stdout)
+
+    def test_patch_via_cli(self):
+        path = self.write("main.js", ide_main_js())
+        r = self._run("--ide", path)
+        self.assertEqual(r.returncode, 0)
+        self.assertIn("isGoogleInternal", r.stdout)
+        r = self._run("--ide", "--check", path)
+        self.assertIn("patched", r.stdout)
+
+    def test_restore_via_cli(self):
+        original = ide_main_js()
+        path = self.write("main.js", original)
+        self._run("--ide", path)
+        r = self._run("--ide", "--restore", path)
+        self.assertEqual(r.returncode, 0)
+        with open(path, "rb") as f:
+            self.assertEqual(f.read(), original)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class TestIdeAllMode(Tmp):
+
+    def _run(self, *args):
+        return subprocess.run([sys.executable, os.path.join(ROOT, "agpatch.py")]
+                              + list(args), stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, universal_newlines=True,
+                              encoding="utf-8", errors="replace")
+
+    def test_all_rejects_explicit_path(self):
+        """--all и путь вместе бессмысленны: продуктов два."""
+        path = self.write("main.js", ide_main_js())
+        r = self._run("--all", path)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("--all", r.stderr)
+
+    def test_all_patches_cli_and_skips_absent_ide(self):
+        """IDE нет — это не ошибка для --all, код должен быть 0."""
+        r = self._run("--all")
+        self.assertEqual(r.returncode, 0, r.stderr)
