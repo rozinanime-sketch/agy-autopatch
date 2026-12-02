@@ -328,12 +328,13 @@ def _resolve(mach, table, kind, field, fmt):
     return arch, fmt
 
 
-def sha256(path):
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
+def sha256(data):
+    """sha256 по уже прочитанным байтам.
+
+    Раньше функция принимала путь и перечитывала файл; на бинарнике 272 МБ
+    это лишние ~190 мс при каждом запуске, то есть четверть всего времени.
+    """
+    return hashlib.sha256(data).hexdigest()
 
 
 def text_bounds(data):
@@ -739,7 +740,11 @@ def apply_patch(path, data, arch, found, say, check_only):
     buf = bytearray(data)
     for off, new in new_bytes.items():
         buf[off:off + len(new)] = new
-    record["sha256_after"] = hashlib.sha256(bytes(buf)).hexdigest()
+    # bytes(buf) — копия всех 272 МБ, а хеш нужен дважды (в sidecar и в
+    # отчёте). Считаем один раз и переиспользуем.
+    patched_bytes = bytes(buf)
+    digest = sha256(patched_bytes)
+    record["sha256_after"] = digest
 
     # Порядок важен: сначала подменяем бинарник, потом кладём sidecar. Если
     # процесс убьют между шагами, останется пропатченный файл БЕЗ sidecar —
@@ -747,7 +752,7 @@ def apply_patch(path, data, arch, found, say, check_only):
     # sidecar, описывающий патч, которого нет.
     write_atomic(path, buf)
     write_sidecar(path, record)
-    say(f"готово. новый sha256={sha256(path)[:16]}…")
+    say(f"готово. новый sha256={digest[:16]}…")
     announce_signature(path, say)
     return 0
 
@@ -801,7 +806,7 @@ def undo_patch(path, data, arch, found, say):
 
     write_atomic(path, buf)
     keep_sidecar_for_rest(path, record, done)
-    say(f"готово, sha256={sha256(path)[:16]}…")
+    say(f"готово, sha256={sha256(bytes(buf))[:16]}…")
     announce_signature(path, say)
     return 0
 
@@ -972,7 +977,7 @@ def announce_signature(path, say):
 def report(path, data, arch, fmt, found, syms, say):
     say(f"файл:    {path}")
     say(f"формат:  {fmt}, {arch}, {len(data)} байт")
-    say(f"sha256:  {sha256(path)[:16]}…")
+    say(f"sha256:  {sha256(data)[:16]}…")
     if not syms.ok:
         say("pclntab: не разобран — площадки ищутся по всему файлу (менее строго)")
     for f in found:
