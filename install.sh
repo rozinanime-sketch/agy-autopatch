@@ -20,7 +20,7 @@ SYSTEMD="$HOME/.config/systemd/user"
 LAUNCHD="$HOME/Library/LaunchAgents"
 LABEL="io.github.agpatch"
 SELF_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-AGPATCH_RAW="${AGPATCH_RAW:-https://raw.githubusercontent.com/rozinanime-sketch/agy-autopatch/main/agpatch.py}"
+AGPATCH_RAW="${AGPATCH_RAW:-https://raw.githubusercontent.com/rozinanime-sketch/agy-autopatch/master/agpatch.py}"
 
 say() { printf '%s\n' "$*"; }
 die() { printf 'ошибка: %s\n' "$*" >&2; exit 1; }

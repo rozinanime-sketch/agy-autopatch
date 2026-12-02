@@ -69,7 +69,7 @@ git clone <этот-репозиторий> && cd agpatch
 Или одной строкой, без клонирования:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/rozinanime-sketch/agy-autopatch/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/rozinanime-sketch/agy-autopatch/master/install.sh | sh
 ```
 
 Скрипт поставит патчер в `~/.local/bin/agpatch`, проверит, что он находит площадки
