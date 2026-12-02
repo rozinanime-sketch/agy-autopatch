@@ -16,8 +16,8 @@
 `authclient.checkEnterpriseOnboarding` и в `backend.(*ServerBackend).handleAuthResult.func1`.
 Внутри функции шаблон короткий (`cmp byte [reg+8],0` + условный переход), а
 регистр и смещение читаются из самих байтов — поэтому патч пишет в то же поле,
-которое проверял оригинал. Если pclntab не разобран (неизвестная упаковка,
-обфускация), патчер откатывается на длинные байтовые сигнатуры по всему файлу.
+которое проверял оригинал. Если pclntab не разобран (неизвестная упаковка),
+патчер откатывается на длинные байтовые сигнатуры по всему файлу.
 
 Снимаются две проверки:
 
@@ -37,120 +37,280 @@ import argparse
 import hashlib
 import json
 import os
-import platform
 import re
 import shutil
 import struct
 import subprocess
 import sys
 
-# ── площадки x86-64 ─────────────────────────────────────────────────────
-# 1) PersonalAuthValidator.Validate:
-#    test rbx,rbx ; jne fail ; cmp byte [rax+8],0 ; je fail ; mov rdx,[rsp+0x70]
-#    В 1.5.22 хвост стал mov rdx,[rsp+0x78]; mov [rax+0x60],rdx — поэтому
-#    [rsp+0x70|0x78] и последняя инструкция включены в подпись, чтобы не
-#    поймать постороннюю площадку.
-X64_S1 = re.compile(
-    rb"\x48\x85\xdb\x75(.)\x80\x78\x08\x00\x74(.)\x48\x8b\x54\x24[\x70\x78]"
-    rb"\x48\x89\x50", re.S)
-X64_S1_AT, X64_S1_LEN = 5, 6
-X64_S1_NEW = bytes.fromhex("c64008019090")     # mov byte [rax+8],1 ; nop ; nop
-X64_S1_OLD = b"\x80\x78\x08\x00\x74"           # + смещение je (1 байт)
-X64_S1_PATCHED = re.compile(
-    rb"\x48\x85\xdb\x75(.)" + X64_S1_NEW + rb"\x48\x8b\x54\x24[\x70\x78]"
-    rb"\x48\x89\x50", re.S)
-# короткие шаблоны для поиска ВНУТРИ уже найденной функции: регистр и хвост
-# инструкций не важны, потому что функция определена по имени
-X64_S1_INNER = re.compile(rb"\x80[\x78-\x7f]\x08\x00\x74.")
-X64_S1_INNER_PATCHED = re.compile(rb"\xc6[\x40-\x47]\x08\x01")
-
-# 2) handleAuthResult.func1:
-#    test rax,rax ; jne ; test rcx,rcx ; je good ; cmp byte [rcx+8],0 ; jne good ; mov rax,rcx
-X64_S2 = re.compile(
-    rb"\x48\x85\xc0\x0f\x85(....)\x48\x85\xc9\x0f\x84(....)"
-    rb"\x80\x79\x08\x00\x0f\x85(....)\x48\x89\xc8", re.S)
-X64_S2_AT, X64_S2_LEN = 18, 10
-X64_S2_NEW_HEAD = bytes.fromhex("c6410801")    # mov byte [rcx+8],1
-X64_S2_PATCHED = re.compile(
-    rb"\x48\x85\xc0\x0f\x85(....)\x48\x85\xc9\x0f\x84(....)"
-    rb"\xc6\x41\x08\x01\xe9(....)\x90\x48\x89\xc8", re.S)
-X64_S2_INNER = re.compile(rb"\x80[\x79-\x7f]\x08\x00\x0f\x85")
-X64_S2_INNER_PATCHED = re.compile(rb"\xc6[\x41-\x47]\x08\x01")
-
-# ── площадки ARM64 (AArch64) ────────────────────────────────────────────
-# 1) hasValidAuth: ldrb w3,[x0,#8] ; tbz w3,#0,skip ; ldp x3,x4,[sp,#0x80] ;
-#    stp x3,x4,[x0,#0x60]  ->  mov w3,#1 ; strb w3,[x0,#8] ; (тот же хвост)
-ARM_A1 = re.compile(
-    rb"\x03\x20\x40\x39[\x03\x23\x43\x63\x83\xa3\xc3\xe3].[\x00-\x07]\x36"
-    rb"\xe3\x13\x48\xa9\x03\x10\x06\xa9", re.S)
-ARM_A1_AT, ARM_A1_LEN = 0, 8
-ARM_A1_NEW = bytes.fromhex("23008052032000 39".replace(" ", ""))
-ARM_A1_PATCHED = re.compile(
-    rb"\x23\x00\x80\x52\x03\x20\x00\x39"
-    rb"\xe3\x13\x48\xa9\x03\x10\x06\xa9", re.S)
-ARM_A1_INNER = re.compile(rb".\x20\x40\x39..[\x00-\x07]\x36", re.S)
-ARM_A1_INNER_PATCHED = re.compile(rb".\x00\x80\x52.\x20\x00\x39", re.S)
-
-# 2) eligibility: ldrb w2,[x0,#8] ; tbnz w2,#0,eligible ; bl IneligibilityFromResult
-#    ->  mov w2,#1 ; tbnz w2,#0,eligible   (tbnz сохраняется как есть)
-ARM_A2 = re.compile(
-    rb"\x02\x20\x40\x39[\x02\x22\x42\x62\x82\xa2\xc2\xe2].[\x00-\x07]\x37"
-    rb"...[\x94-\x97]\xe0\x87\x0e\xa9\xe2\x8f\x0f\xa9\xe4\x97\x10\xa9\xe6\x9f\x11\xa9",
-    re.S)
-ARM_A2_AT, ARM_A2_LEN = 0, 4
-ARM_A2_NEW = bytes.fromhex("22008052")         # mov w2,#1
-ARM_A2_PATCHED = re.compile(
-    rb"\x22\x00\x80\x52[\x02\x22\x42\x62\x82\xa2\xc2\xe2].[\x00-\x07]\x37"
-    rb"...[\x94-\x97]\xe0\x87\x0e\xa9\xe2\x8f\x0f\xa9\xe4\x97\x10\xa9\xe6\x9f\x11\xa9",
-    re.S)
-ARM_A2_INNER = re.compile(rb".\x20\x40\x39..[\x00-\x07]\x37", re.S)
-ARM_A2_INNER_PATCHED = re.compile(rb".\x00\x80\x52..[\x00-\x07]\x37", re.S)
-
-SITES = {
-    "x64": [
-        ("x64_s1", X64_S1, X64_S1_PATCHED, X64_S1_INNER, X64_S1_INNER_PATCHED,
-         X64_S1_AT, X64_S1_LEN, "hasValidAuth (PersonalAuthValidator.Validate)"),
-        ("x64_s2", X64_S2, X64_S2_PATCHED, X64_S2_INNER, X64_S2_INNER_PATCHED,
-         X64_S2_AT, X64_S2_LEN, "eligibility (handleAuthResult.func1)"),
-    ],
-    "arm64": [
-        ("arm64_a1", ARM_A1, ARM_A1_PATCHED, ARM_A1_INNER, ARM_A1_INNER_PATCHED,
-         ARM_A1_AT, ARM_A1_LEN, "hasValidAuth (arm64)"),
-        ("arm64_a2", ARM_A2, ARM_A2_PATCHED, ARM_A2_INNER, ARM_A2_INNER_PATCHED,
-         ARM_A2_AT, ARM_A2_LEN, "eligibility (arm64)"),
-    ],
-}
-
 SIDECAR_SUFFIX = ".agpatch.json"
 
 
-# ── определение платформы бинарника ─────────────────────────────────────
+# ══════════════════════════════════════════════════════════════════════════
+#  Площадки
+# ══════════════════════════════════════════════════════════════════════════
+# Каждая площадка — потомок Site и знает о себе всё: где искать, какие байты
+# писать, какие восстанавливать. Выбор поведения — виртуальный вызов, а не
+# цепочка if/elif по строковому id.
+
+
+class Site:
+    """Одна проверка в бинарнике: поиск, патч, откат."""
+
+    id = ""            # короткое имя для отчёта и sidecar
+    desc = ""          # что это за проверка, для --check
+    length = 0         # сколько байт занимает площадка
+    family = None      # регэксп по имени Go-функции (если ищем по символам)
+
+    stock = None       # длинная сигнатура по всему файлу
+    patched = None     # та же площадка после патча
+    at = 0             # смещение самой площадки внутри сигнатуры
+    inner = None       # короткая сигнатура внутри тела функции
+    inner_patched = None
+
+    def locate(self, data, syms):
+        """(смещения стоковых, смещения пропатченных, каким способом искали).
+
+        Сначала по именам функций: шаблон ищется только в их телах, поэтому
+        он может быть коротким и не зависеть от соседних инструкций. Если
+        pclntab не разобран или имён не нашлось — длинная сигнатура по файлу.
+        """
+        stock, patched, mode = [], [], "по шаблону"
+        if syms.ok and self.family:
+            ids = syms.families(self.family)
+            mode = f"по символам ({len(ids)} функц.)"
+            for i in ids:
+                start, size = syms.body(i)
+                if size <= 0:
+                    continue
+                seg = data[start:start + size]
+                stock += [start + m.start() for m in self.inner.finditer(seg)]
+                patched += [start + m.start()
+                            for m in self.inner_patched.finditer(seg)]
+        if not stock and not patched:
+            stock = [m.start() + self.at for m in self.stock.finditer(data)]
+            patched = [m.start() + self.at for m in self.patched.finditer(data)]
+            mode = "по шаблону"
+        return stock, patched, mode
+
+    def patch(self, data, off):
+        """Байты патча; регистр и смещение берутся из оригинала."""
+        raise NotImplementedError
+
+    def restore(self, data, off):
+        """Исходные байты, вычисленные из патченых; None — нужен sidecar."""
+        return None
+
+
+class X64HasValidAuth(Site):
+    """test rbx,rbx ; jne fail ; cmp byte [reg+8],0 ; je fail.
+
+    Между 1.5.18 и 1.5.22 хвост сдвинулся ([rsp+0x70] → [rsp+0x78]), поэтому
+    в длинной сигнатуре хвост записан как [0x70|0x78].
+    """
+
+    id = "x64_s1"
+    desc = "hasValidAuth (PersonalAuthValidator.Validate)"
+    length = 6
+    family = re.compile(
+        r"authclient\.\(\*PersonalAuthValidator\)\.Validate$"
+        r"|authclient\.checkEnterpriseOnboarding$")
+    at = 5
+    stock = re.compile(
+        rb"\x48\x85\xdb\x75.\x80\x78\x08\x00\x74."
+        rb"\x48\x8b\x54\x24[\x70\x78]\x48\x89\x50", re.S)
+    patched = re.compile(
+        rb"\x48\x85\xdb\x75.\xc6\x40\x08\x01\x90\x90"
+        rb"\x48\x8b\x54\x24[\x70\x78]\x48\x89\x50", re.S)
+    inner = re.compile(rb"\x80[\x78-\x7f]\x08\x00\x74.")
+    inner_patched = re.compile(rb"\xc6[\x40-\x47]\x08\x01")
+
+    @staticmethod
+    def _reg(data, off):
+        # ModRM 0x78..0x7F: 0x78 = 0x40|reg, где reg = rax..rdi
+        return data[off + 1] & 0x07
+
+    def patch(self, data, off):
+        # cmp byte [reg+8],0 ; je  ->  mov byte [reg+8],1 ; nop ; nop
+        return bytes([0xC6, 0x40 | self._reg(data, off), 0x08, 0x01, 0x90, 0x90])
+
+    def restore(self, data, off):
+        reg = self._reg(data, off)
+        fail = off + data[off - 1]           # цель jne стоит перед площадкой
+        je = (fail - (off + 6)) & 0xFF
+        return bytes([0x80, 0x78 | reg, 0x08, 0x00, 0x74, je])
+
+
+class X64Eligibility(Site):
+    """test rax,rax ; jne ; test rcx,rcx ; je good ;
+    cmp byte [reg+8],0 ; jne good ; mov rax,rcx."""
+
+    id = "x64_s2"
+    desc = "eligibility (handleAuthResult.func1)"
+    length = 10
+    family = re.compile(r"backend\.\(\*ServerBackend\)\.handleAuthResult\.func1$")
+    at = 18
+    stock = re.compile(
+        rb"\x48\x85\xc0\x0f\x85....\x48\x85\xc9\x0f\x84...."
+        rb"\x80\x79\x08\x00\x0f\x85....\x48\x89\xc8", re.S)
+    patched = re.compile(
+        rb"\x48\x85\xc0\x0f\x85....\x48\x85\xc9\x0f\x84...."
+        rb"\xc6\x41\x08\x01\xe9....\x90\x48\x89\xc8", re.S)
+    inner = re.compile(rb"\x80[\x79-\x7f]\x08\x00\x0f\x85")
+    inner_patched = re.compile(rb"\xc6[\x41-\x47]\x08\x01")
+
+    @staticmethod
+    def _reg(data, off):
+        return data[off + 1] & 0x07
+
+    def patch(self, data, off):
+        # jne good (rel32) -> короткий безусловный прыжок на тот же адрес:
+        # mov byte [reg+8],1 ; jmp good ; nop
+        disp = int.from_bytes(data[off + 6:off + 10], "little", signed=True)
+        rel = (disp + 1) & 0xFFFFFFFF
+        return (bytes([0xC6, 0x40 | self._reg(data, off), 0x08, 0x01, 0xE9])
+                + rel.to_bytes(4, "little") + b"\x90")
+
+    def restore(self, data, off):
+        reg = self._reg(data, off)
+        rel = int.from_bytes(data[off + 5:off + 9], "little", signed=True)
+        je = (rel - 1) & 0xFFFFFFFF
+        return (bytes([0x80, 0x78 | reg, 0x08, 0x00, 0x0F, 0x85])
+                + je.to_bytes(4, "little"))
+
+
+class ArmHasValidAuth(Site):
+    """ldrb wN,[xR,#imm] ; tbz wN,#0,skip ; ldp/stp хвост."""
+
+    id = "arm64_a1"
+    desc = "hasValidAuth (arm64)"
+    length = 8
+    family = X64HasValidAuth.family      # те же имена функций, что и на x64
+    at = 0
+    stock = re.compile(
+        rb"\x03\x20\x40\x39[\x03\x23\x43\x63\x83\xa3\xc3\xe3].[\x00-\x07]\x36"
+        rb"\xe3\x13\x48\xa9\x03\x10\x06\xa9", re.S)
+    patched = re.compile(
+        rb"\x23\x00\x80\x52\x03\x20\x00\x39"
+        rb"\xe3\x13\x48\xa9\x03\x10\x06\xa9", re.S)
+    inner = re.compile(rb".\x20\x40\x39..[\x00-\x07]\x36", re.S)
+    inner_patched = re.compile(rb".\x00\x80\x52.\x20\x00\x39", re.S)
+
+    def patch(self, data, off):
+        # ldrb wN,[xR,#imm] разбирается на поля и собирается обратно как
+        # movz wN,#1 ; strb wN,[xR,#imm] — смена регистра или поля не сломает.
+        ldrb = int.from_bytes(data[off:off + 4], "little")
+        w = ldrb & 0x1F
+        rn = (ldrb >> 5) & 0x1F
+        imm = (ldrb >> 10) & 0xFFF
+        mov = 0x52800000 | (1 << 5) | w
+        strb = 0x39000000 | (imm << 10) | (rn << 5) | w
+        return mov.to_bytes(4, "little") + strb.to_bytes(4, "little")
+
+    def restore(self, data, off):
+        # tbz-дисплейсмент перезаписан и не восстанавливается вычислением
+        return None
+
+
+class ArmEligibility(Site):
+    """ldrb wN,[x0,#8] ; tbnz wN,#0,eligible ; bl IneligibilityFromResult."""
+
+    id = "arm64_a2"
+    desc = "eligibility (arm64)"
+    length = 4
+    family = X64Eligibility.family
+    at = 0
+    stock = re.compile(
+        rb"\x02\x20\x40\x39[\x02\x22\x42\x62\x82\xa2\xc2\xe2].[\x00-\x07]\x37"
+        rb"...[\x94-\x97]\xe0\x87\x0e\xa9\xe2\x8f\x0f\xa9"
+        rb"\xe4\x97\x10\xa9\xe6\x9f\x11\xa9", re.S)
+    patched = re.compile(
+        rb"\x22\x00\x80\x52[\x02\x22\x42\x62\x82\xa2\xc2\xe2].[\x00-\x07]\x37"
+        rb"...[\x94-\x97]\xe0\x87\x0e\xa9\xe2\x8f\x0f\xa9"
+        rb"\xe4\x97\x10\xa9\xe6\x9f\x11\xa9", re.S)
+    inner = re.compile(rb".\x20\x40\x39..[\x00-\x07]\x37", re.S)
+    inner_patched = re.compile(rb".\x00\x80\x52..[\x00-\x07]\x37", re.S)
+
+    def patch(self, data, off):
+        w = data[off] & 0x1F
+        return (0x52800000 | (1 << 5) | w).to_bytes(4, "little")   # movz wN,#1
+
+    def restore(self, data, off):
+        # ldrb wN,[x0,#8]: rn=0 и imm=8 зашиты в базу, номер регистра — в патче
+        w = data[off] & 0x1F
+        return (0x39402000 | w).to_bytes(4, "little")
+
+
+SITES = {
+    "x64": [X64HasValidAuth(), X64Eligibility()],
+    "arm64": [ArmHasValidAuth(), ArmEligibility()],
+}
+SITE_BY_ID = {s.id: s for group in SITES.values() for s in group}
+
+
+class Found:
+    """Результат поиска одной площадки в конкретном файле."""
+
+    __slots__ = ("site", "stock", "patched", "mode")
+
+    def __init__(self, site, stock, patched, mode):
+        self.site, self.stock, self.patched, self.mode = site, stock, patched, mode
+
+    @property
+    def total(self):
+        return len(self.stock) + len(self.patched)
+
+    @property
+    def offset(self):
+        if len(self.stock) == 1:
+            return self.stock[0]
+        if len(self.patched) == 1:
+            return self.patched[0]
+        return None
+
+    @property
+    def state(self):
+        if len(self.stock) == 1:
+            return f"стоковая @0x{self.stock[0]:X}"
+        if len(self.patched) == 1:
+            return f"пропатчена @0x{self.patched[0]:X}"
+        return f"не найдена ({len(self.stock)}/{len(self.patched)})"
+
+
+# ══════════════════════════════════════════════════════════════════════════
+#  Формат файла и таблица символов Go
+# ══════════════════════════════════════════════════════════════════════════
+
+# формат контейнера → машинный тип → архитектура
+ELF_MACHINE = {0x3E: "x64", 0xB7: "arm64"}
+PE_MACHINE = {0x8664: "x64", 0xAA64: "arm64"}
+MACHO_CPUTYPE = {0x01000007: "x64", 0x0100000C: "arm64"}
+
+
 def detect_arch(data):
-    """Возвращает ('x64'|'arm64', 'elf'|'macho'|'pe') или бросает ValueError."""
+    """('x64'|'arm64', 'elf'|'pe'|'macho') или ValueError."""
     if data[:4] == b"\x7fELF":
         if len(data) < 20:
             raise ValueError("обрезанный ELF")
-        mach = struct.unpack_from("<H", data, 18)[0]
-        arch = {0x3E: "x64", 0xB7: "arm64"}.get(mach)
-        if not arch:
-            raise ValueError(f"неизвестная ELF-архитектура e_machine=0x{mach:X}")
-        return arch, "elf"
+        return _resolve(struct.unpack_from("<H", data, 18)[0], ELF_MACHINE,
+                        "ELF", "e_machine", "elf")
     if data[:2] == b"MZ":
-        e_lfanew = struct.unpack_from("<I", data, 0x3C)[0]
-        if data[e_lfanew:e_lfanew + 4] != b"PE\0\0":
+        pe = struct.unpack_from("<I", data, 0x3C)[0]
+        if data[pe:pe + 4] != b"PE\0\0":
             raise ValueError("не найдена PE-подпись")
-        mach = struct.unpack_from("<H", data, e_lfanew + 4)[0]
-        arch = {0x8664: "x64", 0xAA64: "arm64"}.get(mach)
-        if not arch:
-            raise ValueError(f"неизвестная PE-архитектура machine=0x{mach:X}")
-        return arch, "pe"
+        return _resolve(struct.unpack_from("<H", data, pe + 4)[0], PE_MACHINE,
+                        "PE", "machine", "pe")
     if data[:4] in (b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe"):
-        cputype = struct.unpack_from("<I", data, 4)[0]
-        arch = {0x01000007: "x64", 0x0100000C: "arm64"}.get(cputype)
-        if not arch:
-            raise ValueError(f"неизвестная Mach-O архитектура cputype=0x{cputype:X}")
-        return arch, "macho"
+        return _resolve(struct.unpack_from("<I", data, 4)[0], MACHO_CPUTYPE,
+                        "Mach-O", "cputype", "macho")
     raise ValueError("не ELF, не PE и не Mach-O — это не бинарник Antigravity CLI")
+
+
+def _resolve(mach, table, kind, field, fmt):
+    arch = table.get(mach)
+    if not arch:
+        raise ValueError(f"неизвестная {kind}-архитектура {field}=0x{mach:X}")
+    return arch, fmt
 
 
 def sha256(path):
@@ -161,115 +321,127 @@ def sha256(path):
     return h.hexdigest()
 
 
-# ── таблица символов Go (pclntab) ───────────────────────────────────────
-# Сигнатуры привязаны к байтам инструкций и ломаются, когда Google меняет
-# регистры или порядок инструкций (так случилось между 1.5.18 и 1.5.22).
-# Имена функций в pclntab при этом не меняются. Поэтому площадка ищется в два
-# шага: сначала по имени функции, затем шаблон внутри её тела. Если pclntab
-# разобрать не удалось, патчер откатывается на поиск по всему файлу.
-
-PCLNTAB_MAGIC = re.compile(rb"\xf1\xff\xff\xff\x00\x00[\x01\x02\x04]\x08")
-
-# каким функциям принадлежат площадки. Имена точные: широкий шаблон по пакету
-# поймал бы десяток соседних функций с таким же `cmp byte [rax+8],0`.
-FAMILY = {
-    "x64_s1": re.compile(
-        r"authclient\.\(\*PersonalAuthValidator\)\.Validate$"
-        r"|authclient\.checkEnterpriseOnboarding$"),
-    "arm64_a1": re.compile(
-        r"authclient\.\(\*PersonalAuthValidator\)\.Validate$"
-        r"|authclient\.checkEnterpriseOnboarding$"),
-    "x64_s2": re.compile(r"backend\.\(\*ServerBackend\)\.handleAuthResult\.func1$"),
-    "arm64_a2": re.compile(r"backend\.\(\*ServerBackend\)\.handleAuthResult\.func1$"),
-}
-
-
 def text_bounds(data):
-    """(файловое смещение __text, его VA, размер) или None."""
-    if data[:4] == b"\x7fELF":
-        e_shoff = struct.unpack_from("<Q", data, 0x28)[0]
-        es = struct.unpack_from("<H", data, 0x3A)[0]
-        en = struct.unpack_from("<H", data, 0x3C)[0]
-        si = struct.unpack_from("<H", data, 0x3E)[0]
-        shstr = struct.unpack_from("<Q", data, e_shoff + si * es + 0x18)[0]
-        for k in range(en):
-            o = e_shoff + k * es
-            no = struct.unpack_from("<I", data, o)[0]
-            if data[shstr + no:data.find(b"\0", shstr + no)] == b".text":
-                return (struct.unpack_from("<Q", data, o + 0x18)[0],
-                        struct.unpack_from("<Q", data, o + 0x10)[0],
-                        struct.unpack_from("<Q", data, o + 0x20)[0])
-        return None
-    if data[:2] == b"MZ":
-        pe = struct.unpack_from("<I", data, 0x3C)[0]
-        if data[pe:pe + 4] != b"PE\0\0":
-            return None
-        nsec = struct.unpack_from("<H", data, pe + 6)[0]
-        optsz = struct.unpack_from("<H", data, pe + 20)[0]
-        opt = pe + 24
-        base = (struct.unpack_from("<Q", data, opt + 24)[0]
-                if struct.unpack_from("<H", data, opt)[0] == 0x20B
-                else struct.unpack_from("<I", data, opt + 28)[0])
-        sec = opt + optsz
-        for i in range(nsec):
-            o = sec + i * 40
-            if data[o:o + 8].rstrip(b"\0") == b".text":
-                return (struct.unpack_from("<I", data, o + 20)[0],
-                        base + struct.unpack_from("<I", data, o + 12)[0],
-                        struct.unpack_from("<I", data, o + 8)[0])
-        return None
-    if data[:4] in (b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe"):
-        ncmds = struct.unpack_from("<I", data, 16)[0]
-        off = 32
-        for _ in range(ncmds):
-            cmd = struct.unpack_from("<I", data, off)[0]
-            sz = struct.unpack_from("<I", data, off + 4)[0]
-            if sz == 0:
-                return None
-            if cmd == 0x19:                       # LC_SEGMENT_64
-                for i in range(struct.unpack_from("<I", data, off + 64)[0]):
-                    o = off + 72 + i * 80
-                    if data[o:o + 16].rstrip(b"\0") == b"__text":
-                        return (struct.unpack_from("<I", data, o + 48)[0],
-                                struct.unpack_from("<Q", data, o + 32)[0],
-                                struct.unpack_from("<Q", data, o + 40)[0])
-            off += sz
+    """(файловое смещение __text, его VA, размер) или None.
+
+    Разбор контейнера вынесен в отдельные функции и выбирается по сигнатуре
+    файла — без цепочки if в теле.
+    """
+    for magic, parser in _TEXT_PARSERS:
+        if data[:len(magic)] == magic:
+            return parser(data)
     return None
 
 
+def _elf_text(data):
+    shoff = struct.unpack_from("<Q", data, 0x28)[0]
+    shentsize = struct.unpack_from("<H", data, 0x3A)[0]
+    shnum = struct.unpack_from("<H", data, 0x3C)[0]
+    shstrndx = struct.unpack_from("<H", data, 0x3E)[0]
+    strtab = struct.unpack_from("<Q", data, shoff + shstrndx * shentsize + 0x18)[0]
+    for k in range(shnum):
+        o = shoff + k * shentsize
+        nameoff = struct.unpack_from("<I", data, o)[0]
+        name = data[strtab + nameoff:data.find(b"\0", strtab + nameoff)]
+        if name == b".text":
+            # fileoff (0x18), а не addr (0x10): в файле секция лежит по смещению
+            return (struct.unpack_from("<Q", data, o + 0x18)[0],
+                    struct.unpack_from("<Q", data, o + 0x10)[0],
+                    struct.unpack_from("<Q", data, o + 0x20)[0])
+    return None
+
+
+def _pe_text(data):
+    pe = struct.unpack_from("<I", data, 0x3C)[0]
+    if data[pe:pe + 4] != b"PE\0\0":
+        return None
+    nsec = struct.unpack_from("<H", data, pe + 6)[0]
+    optsz = struct.unpack_from("<H", data, pe + 20)[0]
+    opt = pe + 24
+    magic = struct.unpack_from("<H", data, opt)[0]
+    base = (struct.unpack_from("<Q", data, opt + 24)[0] if magic == 0x20B
+            else struct.unpack_from("<I", data, opt + 28)[0])
+    for i in range(nsec):
+        o = opt + optsz + i * 40
+        if data[o:o + 8].rstrip(b"\0") == b".text":
+            return (struct.unpack_from("<I", data, o + 20)[0],           # raw
+                    base + struct.unpack_from("<I", data, o + 12)[0],    # VA
+                    struct.unpack_from("<I", data, o + 8)[0])            # size
+    return None
+
+
+def _macho_text(data):
+    ncmds = struct.unpack_from("<I", data, 16)[0]
+    off = 32
+    for _ in range(ncmds):
+        cmd = struct.unpack_from("<I", data, off)[0]
+        size = struct.unpack_from("<I", data, off + 4)[0]
+        if size == 0:
+            return None
+        if cmd == 0x19:                                  # LC_SEGMENT_64
+            nsects = struct.unpack_from("<I", data, off + 64)[0]
+            for i in range(nsects):
+                o = off + 72 + i * 80
+                # нужна именно секция __text: у сегмента __TEXT fileoff другой
+                if data[o:o + 16].rstrip(b"\0") == b"__text":
+                    return (struct.unpack_from("<I", data, o + 48)[0],
+                            struct.unpack_from("<Q", data, o + 32)[0],
+                            struct.unpack_from("<Q", data, o + 40)[0])
+        off += size
+    return None
+
+
+# сигнатура файла → разборщик секции с кодом
+_TEXT_PARSERS = (
+    (b"\x7fELF", _elf_text),
+    (b"MZ", _pe_text),
+    (b"\xcf\xfa\xed\xfe", _macho_text),
+    (b"\xce\xfa\xed\xfe", _macho_text),
+)
+
+PCLNTAB_MAGIC = re.compile(rb"\xf1\xff\xff\xff\x00\x00[\x01\x02\x04]\x08")
+
+
 class GoSymbols:
-    """Разбор pclntab: смещение в файле → имя Go-функции."""
+    """Разбор pclntab: файловое смещение → имя Go-функции.
+
+    Имена функций в pclntab не меняются при обычных релизах, в отличие от
+    байтов инструкций, поэтому площадки ищутся по ним.
+    """
 
     def __init__(self, data):
         self.d = data
         self.ok = False
-        tb = text_bounds(data)
-        if not tb:
+        bounds = text_bounds(data)
+        if not bounds:
             return
-        self.foff = tb[0]
-        for mm in PCLNTAB_MAGIC.finditer(data):
-            m = mm.start()
+        self.foff = bounds[0]
+        for match in PCLNTAB_MAGIC.finditer(data):
+            m = match.start()
             try:
                 nfunc = struct.unpack_from("<Q", data, m + 8)[0]
-                pcOff = struct.unpack_from("<Q", data, m + 64)[0]
-                fnOff = struct.unpack_from("<Q", data, m + 32)[0]
+                fn_off = struct.unpack_from("<Q", data, m + 32)[0]
+                pc_off = struct.unpack_from("<Q", data, m + 64)[0]
             except struct.error:
                 continue
             if not (1000 < nfunc < 2_000_000):
                 continue
-            if not (0 < pcOff < len(data) - m and 0 < fnOff < len(data) - m):
+            if not (0 < pc_off < len(data) - m and 0 < fn_off < len(data) - m):
                 continue
-            self.m, self.nfunc = m, nfunc
-            self.ft, self.fnbase = m + pcOff, m + fnOff
+            self.nfunc = nfunc
+            self.functab = m + pc_off
+            self.namebase = m + fn_off
             self.ok = True
             return
 
+    def _entry(self, i):
+        return struct.unpack_from("<I", self.d, self.functab + i * 8)[0]
+
     def name(self, i):
-        d = self.d
-        funcoff = struct.unpack_from("<I", d, self.ft + i * 8 + 4)[0]
-        nameoff = struct.unpack_from("<i", d, self.ft + funcoff + 4)[0]
-        s = self.fnbase + nameoff
-        return d[s:d.find(b"\0", s)].decode("utf-8", "replace")
+        funcoff = struct.unpack_from("<I", self.d, self.functab + i * 8 + 4)[0]
+        nameoff = struct.unpack_from("<i", self.d, self.functab + funcoff + 4)[0]
+        start = self.namebase + nameoff
+        return self.d[start:self.d.find(b"\0", start)].decode("utf-8", "replace")
 
     def who(self, fileoff):
         """Имя функции, которой принадлежит файловое смещение."""
@@ -279,7 +451,7 @@ class GoSymbols:
         lo, hi = 0, self.nfunc - 1
         while lo < hi:
             mid = (lo + hi + 1) // 2
-            if struct.unpack_from("<I", self.d, self.ft + mid * 8)[0] <= off:
+            if self._entry(mid) <= off:
                 lo = mid
             else:
                 hi = mid - 1
@@ -290,10 +462,9 @@ class GoSymbols:
 
     def body(self, i):
         """(файловое смещение, длина) тела функции номер i."""
-        a = struct.unpack_from("<I", self.d, self.ft + i * 8)[0]
-        b = (struct.unpack_from("<I", self.d, self.ft + (i + 1) * 8)[0]
-             if i + 1 < self.nfunc else a + 65536)
-        return self.foff + a, max(0, b - a)
+        start = self._entry(i)
+        end = (self._entry(i + 1) if i + 1 < self.nfunc else start + 65536)
+        return self.foff + start, max(0, end - start)
 
     def families(self, pattern):
         """Номера функций, чьё имя подходит под pattern."""
@@ -307,95 +478,9 @@ class GoSymbols:
         return out
 
 
-def scan(data, arch, syms=None):
-    """[(site_id, offset, stock?, описание)] — по одной площадке каждого вида.
-
-    Поиск в два шага:
-      1. если pclntab разобран — находим функции нужного пакета по ИМЕНИ и
-         ищем шаблон только внутри их тел. Шаблон тогда может быть коротким
-         (регистр и хвост инструкций не важны), а посторонние совпадения
-         в чужих функциях исключены по построению;
-      2. если pclntab не разобран — ищем по всему файлу длинным шаблоном
-         (как в версиях до 2.0); это менее устойчиво к смене регистров.
-
-    Возвращает также, каким способом искали, — это печатается в --check."""
-    found = []
-    for sid, sig, sig_patched, sig_inner, sig_inner_patched, at, ln, desc in SITES[arch]:
-        stock, patched, mode = [], [], "по шаблону"
-        fam = FAMILY.get(sid)
-        if syms is not None and syms.ok and fam:
-            ids = syms.families(fam)
-            mode = f"по символам ({len(ids)} функц.)"
-            for i in ids:
-                st, ln_body = syms.body(i)
-                if ln_body <= 0:
-                    continue
-                seg = data[st:st + ln_body]
-                # inner-шаблоны начинаются ровно на площадке, поэтому at не нужен
-                stock += [st + m.start() for m in sig_inner.finditer(seg)]
-                patched += [st + m.start() for m in sig_inner_patched.finditer(seg)]
-        if not stock and not patched:
-            stock = [m.start() + at for m in sig.finditer(data)]
-            patched = [m.start() + at for m in sig_patched.finditer(data)]
-            mode = "по шаблону" if mode.startswith("по символам") else mode
-        found.append((sid, desc, stock, patched, ln, mode))
-    return found
-
-
-def x64_s2_new_bytes(data, off):
-    """mov byte [rcx+8],1 ; jmp <хороший путь> ; nop — rel32 из исходной jne."""
-    disp = int.from_bytes(data[off + 6:off + 10], "little", signed=True)
-    rel = (disp + 1) & 0xFFFFFFFF
-    return X64_S2_NEW_HEAD + b"\xe9" + rel.to_bytes(4, "little") + b"\x90"
-
-
-def build_patch(data, sid, off):
-    """Байты патча с учётом РЕАЛЬНОГО регистра из оригинальной инструкции.
-
-    Оригинал `80 78 08 00` — это `cmp byte [rax+8],0`, где 0x78 = 0x40|reg.
-    Если Google сменит регистр (например на rbx, как уже было со сдвигом
-    хвоста), жёстко зашитый rax запишет флаг не в то поле. Поэтому reg
-    берётся из байтов площадки: 0x78..0x7F → rax..rdi, а ModRM для mov —
-    0x40|reg."""
-    if sid == "x64_s1":
-        modrm = data[off + 1]              # 0x78 .. 0x7F
-        reg = modrm & 0x07
-        return bytes([0xC6, 0x40 | reg, 0x08, 0x01, 0x90, 0x90])
-    if sid == "x64_s2":
-        return x64_s2_new_bytes(data, off)
-    if sid == "arm64_a1":
-        # Оригинал: ldrb wN,[xR,#imm] ; tbz wN,#0,...  — оба слова заменяются
-        # на movz wN,#1 ; strb wN,[xR,#imm]. Регистр и смещение берутся из
-        # самой ldrb, поэтому смена регистра или поля не сломает патч.
-        ldrb = int.from_bytes(data[off:off + 4], "little")
-        w = ldrb & 0x1F
-        rn = (ldrb >> 5) & 0x1F
-        imm = (ldrb >> 10) & 0xFFF
-        mov = 0x52800000 | (1 << 5) | w              # movz wN,#1
-        strb = 0x39000000 | (imm << 10) | (rn << 5) | w   # strb wN,[xR,#imm]
-        return mov.to_bytes(4, "little") + strb.to_bytes(4, "little")
-    return ARM_A2_NEW
-
-
-def computed_restore(data, sid, off, ln):
-    """Восстановление без sidecar: работает там, где байты вычисляемы."""
-    if sid == "x64_s1":
-        reg = data[off + 1] & 0x07           # реальный регистр из патча
-        fail = off + data[off - 1]           # цель jne перед cmp
-        je = (fail - (off + 6)) & 0xFF
-        return bytes([0x80, 0x78 | reg, 0x08, 0x00, 0x74, je])
-    if sid == "x64_s2":
-        reg = data[off + 1] & 0x07
-        rel = int.from_bytes(data[off + 5:off + 9], "little", signed=True)
-        je = (rel - 1) & 0xFFFFFFFF
-        return (bytes([0x80, 0x78 | reg, 0x08, 0x00]) +
-                b"\x0f\x85" + je.to_bytes(4, "little"))
-    if sid == "arm64_a1":
-        # патч перезаписывает и ldrb, и tbz (дисплейсмент tbz зависит от версии),
-        # поэтому без sidecar исходные байты не восстановить
-        return None
-    return b"\x02\x20\x40\x39"              # ldrb w2,[x0,#8]
-
+# ══════════════════════════════════════════════════════════════════════════
+#  Файловые операции
+# ══════════════════════════════════════════════════════════════════════════
 
 def sidecar_path(path):
     return path + SIDECAR_SUFFIX
@@ -418,9 +503,147 @@ def resign_macos(path):
     try:
         r = subprocess.run(["codesign", "--force", "--sign", "-", path],
                            capture_output=True, text=True)
-        return "подписан ad-hoc" if r.returncode == 0 else f"codesign: {r.stderr.strip()[:120]}"
+        return ("подписан ad-hoc" if r.returncode == 0
+                else f"codesign: {r.stderr.strip()[:120]}")
     except FileNotFoundError:
         return "codesign не найден — подпишите вручную"
+
+
+def autodetect():
+    """Ищет бинарник agy там, куда его ставит официальный установщик."""
+    name = "agy.exe" if os.name == "nt" else "agy"
+    home = os.path.expanduser("~")
+    cands = [shutil.which(name)]
+    if os.name == "nt":
+        for root in (os.environ.get("LOCALAPPDATA"), os.environ.get("PROGRAMFILES"),
+                     os.environ.get("PROGRAMFILES(X86)")):
+            if root:
+                cands += [os.path.join(root, "Programs", "antigravity-cli", name),
+                          os.path.join(root, "antigravity-cli", name),
+                          os.path.join(root, "Programs", "antigravity", name)]
+    else:
+        cands += [os.path.join(d, name) for d in (
+            os.path.join(home, ".local", "bin"), os.path.join(home, "bin"),
+            "/usr/local/bin", "/opt/homebrew/bin", "/usr/bin")]
+    cands.append(os.path.join(home, ".gemini", "bin", name))
+    for c in filter(None, cands):
+        if os.path.isfile(c) and os.access(c, os.R_OK):
+            return c
+    sys.exit("не нашёл бинарник agy — укажите путь аргументом")
+
+
+# ══════════════════════════════════════════════════════════════════════════
+#  Сценарии
+# ══════════════════════════════════════════════════════════════════════════
+
+def scan(data, arch, syms):
+    """[Found] — по одной записи на площадку этой архитектуры."""
+    return [Found(site, *site.locate(data, syms)) for site in SITES[arch]]
+
+
+def read_sidecar(path):
+    try:
+        with open(sidecar_path(path)) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def apply_patch(path, data, arch, found, say, check_only):
+    todo = [(f.site, f.offset) for f in found if f.stock]
+    if not todo:
+        say("уже пропатчено: " + ", ".join(
+            f"{f.site.id} @0x{f.offset:X}" for f in found if f.patched))
+        return 0
+
+    record = {"version": 2, "arch": arch,
+              "format": detect_arch(data)[1], "sites": []}
+    new_bytes = {}
+    for site, off in todo:
+        old = data[off:off + site.length]
+        new = site.patch(data, off)
+        new_bytes[off] = new
+        say(f"  {site.id}: 0x{off:X}  {old.hex(' ')}  ->  {new.hex(' ')}")
+        record["sites"].append({"id": site.id, "offset": off,
+                                "original": old.hex(), "patched": new.hex()})
+
+    if check_only:
+        say("режим --check: файл не изменён")
+        return 0
+
+    buf = bytearray(data)
+    for off, new in new_bytes.items():
+        buf[off:off + len(new)] = new
+
+    # sidecar нужен для точного откатa на arm64, где обе инструкции перезаписываются
+    with open(sidecar_path(path), "w") as f:
+        json.dump(record, f, indent=1)
+
+    write_atomic(path, buf)
+    say(f"готово. новый sha256={sha256(path)[:16]}…")
+    announce_signature(path, say)
+    return 0
+
+
+def undo_patch(path, data, arch, found, say):
+    record = read_sidecar(path)
+    buf = bytearray(data)
+    done = []
+
+    if record and record.get("arch") == arch:
+        for entry in record["sites"]:
+            off, sid = entry["offset"], entry["id"]
+            expect = bytes.fromhex(entry["patched"])
+            if bytes(buf[off:off + len(expect)]) != expect:
+                print(f"  {sid}: байты не совпадают с записанным патчем — "
+                      f"пропущено", file=sys.stderr)
+                continue
+            orig = bytes.fromhex(entry["original"])
+            buf[off:off + len(orig)] = orig
+            say(f"  снят {sid} @0x{off:X}")
+            done.append(sid)
+        if not done:
+            print("sidecar есть, но откатывать нечего", file=sys.stderr)
+            return 1
+    else:
+        for f in found:
+            if len(f.patched) != 1:
+                continue
+            off = f.patched[0]
+            orig = f.site.restore(buf, off)
+            if orig is None:
+                print(f"  {f.site.id}: откат требует sidecar (исходные байты "
+                      f"не вычисляются) — пропущено", file=sys.stderr)
+                continue
+            buf[off:off + len(orig)] = orig
+            say(f"  снят {f.site.id} @0x{off:X} (вычислено)")
+            done.append(f.site.id)
+        if not done:
+            print("файл не пропатчен — откатывать нечего")
+            return 0
+
+    write_atomic(path, buf)
+    if os.path.isfile(sidecar_path(path)):
+        os.unlink(sidecar_path(path))
+    say(f"готово, sha256={sha256(path)[:16]}…")
+    announce_signature(path, say)
+    return 0
+
+
+def announce_signature(path, say):
+    msg = resign_macos(path)
+    if msg:
+        say(f"подпись: {msg}")
+
+
+def report(path, data, arch, fmt, found, syms, say):
+    say(f"файл:    {path}")
+    say(f"формат:  {fmt}, {arch}, {len(data)} байт")
+    say(f"sha256:  {sha256(path)[:16]}…")
+    if not syms.ok:
+        say("pclntab: не разобран — площадки ищутся по всему файлу (менее строго)")
+    for f in found:
+        say(f"  {f.site.id:9} {f.site.desc:44} {f.state}")
 
 
 def main():
@@ -433,10 +656,9 @@ def main():
     ap.add_argument("--restore", action="store_true", help="снять патч")
     ap.add_argument("--quiet", action="store_true",
                     help="молчать, если патч уже на месте (для автопатча)")
-    a = ap.parse_args()
+    args = ap.parse_args()
 
-    path = a.path or autodetect()
-    path = os.path.abspath(os.path.expanduser(path))
+    path = os.path.abspath(os.path.expanduser(args.path or autodetect()))
     if not os.path.isfile(path):
         sys.exit(f"нет файла: {path}")
 
@@ -448,153 +670,21 @@ def main():
     except ValueError as e:
         sys.exit(f"{path}: {e}")
 
-    say = (lambda *x: None) if a.quiet else print
-    say(f"файл:    {path}")
-    say(f"формат:  {fmt}, {arch}, {len(data)} байт")
-    say(f"sha256:  {sha256(path)[:16]}…")
-
+    say = (lambda *x: None) if args.quiet else print
     syms = GoSymbols(data)
-    if not syms.ok:
-        say("pclntab: не разобран — площадки ищутся по всему файлу (менее строго)")
-
     found = scan(data, arch, syms)
-    missing = [sid for sid, _d, stock, patched, _l, _m in found
-               if len(stock) + len(patched) != 1]
-    for sid, desc, stock, patched, _l, _m in found:
-        if len(stock) == 1:
-            state, off = "стоковая", stock[0]
-        elif len(patched) == 1:
-            state, off = "пропатчена", patched[0]
-        else:
-            state, off = f"не найдена ({len(stock)}/{len(patched)})", None
-        at = f" @0x{off:X}" if off is not None else ""
-        say(f"  {sid:9} {desc:44} {state}{at}")
+    report(path, data, arch, fmt, found, syms, say)
 
+    missing = [f.site.id for f in found if f.total != 1]
     if missing:
         print(f"площадки не найдены однозначно: {missing}. Версия изменилась — "
-              f"нужна новая сигнатура (см. README). Файл не изменён.", file=sys.stderr)
+              f"нужна новая сигнатура (см. README). Файл не изменён.",
+              file=sys.stderr)
         return 1
 
-    if a.restore:
-        return do_restore(path, data, arch, found, say)
-
-    todo = [(sid, off) for sid, _d, stock, patched, _l, _m in found
-            if len(stock) == 1 for off in stock]
-    if not todo:
-        say("уже пропатчено: " + ", ".join(
-            f"{sid} @0x{found_off:X}"
-            for sid, _d, _s, patched, _l, _m in found for found_off in patched))
-        return 0
-
-    rec = {"version": 1, "arch": arch, "format": fmt, "sites": []}
-    for sid, off in todo:
-        ln = next(l for s, _d, _s, _p, l, _m in found if s == sid)
-        new = build_patch(data, sid, off)
-        old = data[off:off + ln]
-        say(f"  {sid}: 0x{off:X}  {old.hex(' ')}  ->  {new.hex(' ')}")
-        rec["sites"].append({"id": sid, "offset": off,
-                             "original": old.hex(), "patched": new.hex()})
-
-    if a.check:
-        say("режим --check: файл не изменён")
-        return 0
-
-    buf = bytearray(data)
-    for sid, off in todo:
-        new = build_patch(data, sid, off)
-        buf[off:off + len(new)] = new
-
-    # sidecar нужен для точного откатa на arm64: там обе инструкции перезаписываются
-    with open(sidecar_path(path), "w") as f:
-        json.dump(rec, f, indent=1)
-
-    write_atomic(path, buf)
-    say(f"готово. новый sha256={sha256(path)[:16]}…")
-    msg = resign_macos(path)
-    if msg:
-        say(f"подпись: {msg}")
-    return 0
-
-
-def do_restore(path, data, arch, found, say):
-    sc = sidecar_path(path)
-    rec = None
-    if os.path.isfile(sc):
-        try:
-            with open(sc) as f:
-                rec = json.load(f)
-        except (OSError, ValueError):
-            rec = None
-
-    done = []
-    buf = bytearray(data)
-    if rec and rec.get("arch") == arch:
-        for s in rec["sites"]:
-            off, sid = s["offset"], s["id"]
-            patched = bytes.fromhex(s["patched"])
-            if bytes(buf[off:off + len(patched)]) != patched:
-                print(f"  {sid}: байты не совпадают с записанным патчем — пропущено",
-                      file=sys.stderr)
-                continue
-            orig = bytes.fromhex(s["original"])
-            buf[off:off + len(orig)] = orig
-            say(f"  снят {sid} @0x{off:X}")
-            done.append(sid)
-        if not done:
-            print("sidecar есть, но откатывать нечего", file=sys.stderr)
-            return 1
-    else:
-        for sid, _d, stock, patched, ln, _m in found:
-            if len(patched) != 1:
-                continue
-            off = patched[0]
-            orig = computed_restore(buf, sid, off, ln)
-            if orig is None:
-                print(f"  {sid}: откат требует sidecar (исходные байты не "
-                      f"вычисляются) — пропущено", file=sys.stderr)
-                continue
-            buf[off:off + len(orig)] = orig
-            say(f"  снят {sid} @0x{off:X} (вычислено)")
-            done.append(sid)
-        if not done:
-            print("файл не пропатчен — откатывать нечего")
-            return 0
-
-    write_atomic(path, buf)
-    if os.path.isfile(sc):
-        os.unlink(sc)
-    say(f"готово, sha256={sha256(path)[:16]}…")
-    msg = resign_macos(path)
-    if msg:
-        say(f"подпись: {msg}")
-    return 0
-
-
-def autodetect():
-    """Ищет бинарник agy там, куда его ставит официальный установщик."""
-    name = "agy.exe" if os.name == "nt" else "agy"
-    cands = []
-    which = shutil.which(name)
-    if which:
-        cands.append(which)
-    home = os.path.expanduser("~")
-    if os.name == "nt":
-        for root in (os.environ.get("LOCALAPPDATA"), os.environ.get("PROGRAMFILES"),
-                     os.environ.get("PROGRAMFILES(X86)")):
-            if not root:
-                continue
-            cands += [os.path.join(root, "Programs", "antigravity-cli", name),
-                      os.path.join(root, "antigravity-cli", name),
-                      os.path.join(root, "Programs", "antigravity", name)]
-    else:
-        cands += [os.path.join(d, name) for d in (
-            os.path.join(home, ".local", "bin"), os.path.join(home, "bin"),
-            "/usr/local/bin", "/opt/homebrew/bin", "/usr/bin")]
-    cands.append(os.path.join(home, ".gemini", "bin", name))
-    for c in cands:
-        if c and os.path.isfile(c) and os.access(c, os.R_OK):
-            return c
-    sys.exit("не нашёл бинарник agy — укажите путь аргументом")
+    if args.restore:
+        return undo_patch(path, data, arch, found, say)
+    return apply_patch(path, data, arch, found, say, args.check)
 
 
 if __name__ == "__main__":
