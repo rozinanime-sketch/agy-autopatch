@@ -529,6 +529,35 @@ class TestSidecar(Tmp):
 #  Конкурентный доступ
 # ══════════════════════════════════════════════════════════════════════════
 
+class TestOldPython(unittest.TestCase):
+    """Патчер обещает Python 3.6+: проверяем, что нет API новее.
+
+    `bytes.hex(sep)` появился в 3.8 и `subprocess.run(capture_output=...)`
+    в 3.7. Ловились уже дважды: тесты проходили на 3.14, а сам патч на 3.6
+    падал TypeError. Тест держит границу.
+    """
+
+    def test_hexsp_matches_bytes_hex(self):
+        data = bytes(range(16))
+        self.assertEqual(ap.hexsp(data), data.hex(" "))
+
+    def test_no_capture_output_in_source(self):
+        src = open(ap.__file__, encoding="utf-8").read()
+        code = "\n".join(l.split("#")[0] for l in src.splitlines())
+        self.assertNotIn("capture_output=", code,
+                         "capture_output требует Python 3.7+, есть _spawn()")
+
+    def test_no_bytes_hex_separator(self):
+        # Ищем именно ВЫЗОВЫ .hex(...) с аргументом, а не упоминания
+        # в докстрингах: разбор через AST, иначе тест ловит сам себя.
+        tree = __import__("ast").parse(open(ap.__file__, encoding="utf-8").read())
+        for node in __import__("ast").walk(tree):
+            if (isinstance(node, __import__("ast").Call)
+                    and isinstance(node.func, __import__("ast").Attribute)
+                    and node.func.attr == "hex" and node.args):
+                self.fail(f"bytes.hex(sep) требует Python 3.8+, строка {node.lineno}")
+
+
 class TestConcurrency(Tmp):
 
     def test_parallel_runs_leave_consistent_state(self):

@@ -720,6 +720,29 @@ def sidecar_path(path):
 _TMP_SEQ = itertools.count()
 
 
+def hexsp(b):
+    """Байты через пробел, как `bytes.hex(' ')`, но без требования Python 3.8.
+
+    `bytes.hex(sep)` появился только в 3.8, а патчер обещает работать на 3.6+:
+    без этой замены сам патч (не --check) падал с TypeError.
+    """
+    return " ".join("%02x" % x for x in b)
+
+
+def _spawn(cmd, text=False, timeout=None):
+    """subprocess.run с захватом вывода, совместимый с Python 3.6.
+
+    Параметр `capture_output` появился только в 3.7, поэтому везде ниже
+    передаём stdout/stderr явно.
+    """
+    kw = {"stdout": subprocess.PIPE, "stderr": subprocess.PIPE}
+    if text:
+        kw.update(text=True, encoding="utf-8", errors="replace")
+    if timeout is not None:
+        kw["timeout"] = timeout
+    return subprocess.run(cmd, **kw)
+
+
 def _temp_beside(path):
     """Уникальное имя рядом с файлом: один каталог — значит rename атомарен.
 
@@ -822,8 +845,7 @@ def resign_macos(path):
     if sys.platform != "darwin":
         return None
     try:
-        r = subprocess.run(["codesign", "--force", "--sign", "-", path],
-                           capture_output=True, text=True)
+        r = _spawn(["codesign", "--force", "--sign", "-", path], text=True)
         return ("подписан ad-hoc" if r.returncode == 0
                 else f"codesign: {r.stderr.strip()[:120]}")
     except FileNotFoundError:
@@ -999,7 +1021,7 @@ def apply_patch(path, data, arch, found, say, check_only):
         original = data[off:off + site.length]
         new = site.patch(data, off)
         new_bytes[off] = new
-        say(f"  {site.id}: 0x{off:X}  {original.hex(' ')}  ->  {new.hex(' ')}")
+        say(f"  {site.id}: 0x{off:X}  {hexsp(original)}  ->  {hexsp(new)}")
         record["sites"].append({"id": site.id, "offset": off,
                                 "original": original.hex(), "patched": new.hex()})
 
@@ -1195,15 +1217,14 @@ def notify(summary, body):
             # буквально. Поэтому ensure_ascii=False.
             def lit(t):
                 return json.dumps(t, ensure_ascii=False)
-            subprocess.run(["osascript", "-e",
-                            f"display notification {lit(body)} "
-                            f'with title "agpatch" '
-                            f"subtitle {lit(summary)}"],
-                           capture_output=True, timeout=5)
+            _spawn(["osascript", "-e",
+                    f"display notification {lit(body)} "
+                    f'with title "agpatch" '
+                    f"subtitle {lit(summary)}"], timeout=5)
             return
         if sys.platform.startswith("linux"):
-            r = subprocess.run(["notify-send", "-a", "agpatch", "-u", "critical",
-                                summary, body], capture_output=True, timeout=5)
+            r = _spawn(["notify-send", "-a", "agpatch", "-u", "critical",
+                        summary, body], timeout=5)
             if r.returncode == 0:
                 return
     except (OSError, subprocess.SubprocessError):
@@ -1242,19 +1263,18 @@ def autostart_state():
     """Включён ли автозапуск, коротко: 'включён', 'выключен', 'macOS', ..."""
     try:
         if sys.platform == "darwin":
-            r = subprocess.run(["launchctl", "print", f"gui/{os.getuid()}/io.github.agpatch"],
-                               capture_output=True, text=True, timeout=5)
+            r = _spawn(["launchctl", "print", f"gui/{os.getuid()}/io.github.agpatch"],
+                       text=True, timeout=5)
             return "включён (launchd)" if r.returncode == 0 else "выключен"
         if sys.platform.startswith("linux"):
             units = []
             for u in ("agpatch.service", "agpatch.path"):
-                r = subprocess.run(["systemctl", "--user", "is-enabled", u],
-                                   capture_output=True, text=True, timeout=5)
+                r = _spawn(["systemctl", "--user", "is-enabled", u],
+                           text=True, timeout=5)
                 units.append(r.stdout.strip() == "enabled")
             return "включён (systemd)" if any(units) else "выключен"
         if os.name == "nt":
-            r = subprocess.run(["schtasks", "/Query", "/TN", "agpatch"],
-                               capture_output=True, text=True)
+            r = _spawn(["schtasks", "/Query", "/TN", "agpatch"], text=True)
             return "включён (schtasks)" if r.returncode == 0 else "выключен"
     except (OSError, subprocess.SubprocessError):
         pass
