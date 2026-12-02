@@ -8,7 +8,7 @@
 
 ```
 $ agpatch --check
-файл:    /home/alex/.local/bin/agy
+файл:    /home/user/.local/bin/agy
 формат:  elf, x64, 285426664 байт
 sha256:  13fb63aa43f4e046…
   x64_s1    hasValidAuth (PersonalAuthValidator.Validate) пропатчена @0x9D25994
