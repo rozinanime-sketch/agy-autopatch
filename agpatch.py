@@ -246,7 +246,6 @@ SITES = {
     "x64": [X64HasValidAuth(), X64Eligibility()],
     "arm64": [ArmHasValidAuth(), ArmEligibility()],
 }
-SITE_BY_ID = {s.id: s for group in SITES.values() for s in group}
 
 
 class Found:
@@ -298,7 +297,12 @@ def detect_arch(data):
         return _resolve(struct.unpack_from("<H", data, 18)[0], ELF_MACHINE,
                         "ELF", "e_machine", "elf")
     if data[:2] == b"MZ":
+        # DOS-заголовок: e_lfanew лежит по 0x3C, значит файл не короче 0x40
+        if len(data) < 0x40:
+            raise ValueError("обрезанный PE: файл короче DOS-заголовка")
         pe = struct.unpack_from("<I", data, 0x3C)[0]
+        if pe + 24 > len(data):
+            raise ValueError(f"обрезанный PE: e_lfanew=0x{pe:X} за пределами файла")
         if data[pe:pe + 4] != b"PE\0\0":
             raise ValueError("не найдена PE-подпись")
         return _resolve(struct.unpack_from("<H", data, pe + 4)[0], PE_MACHINE,
@@ -310,6 +314,8 @@ def detect_arch(data):
             "универсальный (fat) Mach-O: распакуйте нужный срез через "
             "`lipo -thin arm64 -output agy agy` и патчите его")
     if data[:4] in (b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe"):
+        if len(data) < 8:
+            raise ValueError("обрезанный Mach-O: файл короче заголовка")
         return _resolve(struct.unpack_from("<I", data, 4)[0], MACHO_CPUTYPE,
                         "Mach-O", "cputype", "macho")
     raise ValueError("не ELF, не PE и не Mach-O — это не бинарник Antigravity CLI")
@@ -620,11 +626,15 @@ def resign_macos(path):
         return "codesign не найден — подпишите вручную"
 
 
-def autodetect():
-    """Ищет бинарник agy там, куда его ставит официальный установщик."""
+def autodetect(preferred=None):
+    """Ищет бинарник agy там, куда его ставит официальный установщик.
+
+    `preferred` — путь, который надо проверить первым (его передаёт
+    install.sh, чтобы юниты следили за тем же файлом, что и инсталлятор).
+    """
     name = "agy.exe" if os.name == "nt" else "agy"
     home = os.path.expanduser("~")
-    cands = [shutil.which(name)]
+    cands = [preferred, shutil.which(name)]
     if os.name == "nt":
         for root in (os.environ.get("LOCALAPPDATA"), os.environ.get("PROGRAMFILES"),
                      os.environ.get("PROGRAMFILES(X86)")):
@@ -680,6 +690,34 @@ def read_sidecar(path):
         return None
 
 
+def _carry_over_sites(path, data, arch, found, say):
+    """Записи старого sidecar о площадках, которые уже пропатчены и не в todo.
+
+    Нужны, чтобы повторный запуск не терял исходные байты уже пропатченных
+    площадок. На ARM64 `tbz`-дисплейсмент не восстанавливается вычислением,
+    поэтому потеря такой записи означает, что площадку больше нельзя снять.
+    """
+    prev = read_sidecar(path)
+    if not prev or prev.get("arch") != arch:
+        return []
+    # Сверять sha256_after здесь нельзя: файл как раз в промежуточном
+    # состоянии, из-за которого helper и нужен. Вместо этого проверяем
+    # каждую запись по её собственным байтам: если по указанному смещению
+    # лежит записанный патч, площадка действительно ещё пропатчена. Если
+    # файл заменили целиком (обновление agy), байты не совпадут и запись
+    # будет отброшена — чужие смещения в новый sidecar не попадут.
+    pending = {f.site.id for f in found if f.stock}
+    out = []
+    for e in prev.get("sites", []):
+        if e["id"] in pending:
+            continue
+        patched = bytes.fromhex(e["patched"])
+        off = e["offset"]
+        if bytes(data[off:off + len(patched)]) == patched:
+            out.append(e)
+    return out
+
+
 def apply_patch(path, data, arch, found, say, check_only):
     todo = [(f.site, f.offset) for f in found if f.stock]
     if not todo:
@@ -687,17 +725,29 @@ def apply_patch(path, data, arch, found, say, check_only):
             f"{f.site.id} @0x{f.offset:X}" for f in found if f.patched))
         return 0
 
-    record = {"version": 3, "arch": arch,
+    record = {"version": 4, "arch": arch,
               "format": detect_arch(data)[1],
               "sha256_before": hashlib.sha256(data).hexdigest(), "sites": []}
+    # Если часть площадок уже пропатчена (например, прошлый запуск успел
+    # сделать только половину), их исходные байты лежат в старом sidecar.
+    # Без переноса этих записей они пропадут, а на ARM64 откат по одним лишь
+    # патченым байтам невозможен — площадка осталась бы пропатченной навсегда.
+    # ВНИМАНИЕ: актуальный отчёт делает вызов report(); здесь отдельная
+    # переменная, чтобы не затереть sidecar, который читаем ниже.
+    record["sites"] = _carry_over_sites(path, data, arch, found, say)
+    if record["sites"]:
+        # «до патча» — это состояние ДО первого патча, а не до текущего:
+        # иначе сверка откатa сравнивала бы с полупатченным файлом
+        prev = read_sidecar(path) or {}
+        record["sha256_before"] = prev.get("sha256_before") or record["sha256_before"]
     new_bytes = {}
     for site, off in todo:
-        old = data[off:off + site.length]
+        original = data[off:off + site.length]
         new = site.patch(data, off)
         new_bytes[off] = new
-        say(f"  {site.id}: 0x{off:X}  {old.hex(' ')}  ->  {new.hex(' ')}")
+        say(f"  {site.id}: 0x{off:X}  {original.hex(' ')}  ->  {new.hex(' ')}")
         record["sites"].append({"id": site.id, "offset": off,
-                                "original": old.hex(), "patched": new.hex()})
+                                "original": original.hex(), "patched": new.hex()})
 
     if check_only:
         say("режим --check: файл не изменён")
@@ -731,6 +781,12 @@ def undo_patch(path, data, arch, found, say):
         for entry in record["sites"]:
             off, sid = entry["offset"], entry["id"]
             expect = bytes.fromhex(entry["patched"])
+            # смещение из sidecar — данные с диска: битый или подменённый
+            # sidecar не должен привести к записи за пределами файла
+            if not (0 <= off and off + len(expect) <= len(buf)):
+                print(f"  {sid}: смещение 0x{off:X} вне файла — пропущено",
+                      file=sys.stderr)
+                continue
             if bytes(buf[off:off + len(expect)]) != expect:
                 print(f"  {sid}: байты не совпадают с записанным патчем — "
                       f"пропущено", file=sys.stderr)
@@ -846,6 +902,84 @@ def sidecar_matches(record, data, say):
     return False
 
 
+def notify(summary, body):
+    """Показать уведомление пользователю, если он есть за рабочим столом.
+
+    Автопатч работает из systemd/launchd, где stdout уходит в журнал. Без
+    этого сообщения о неудаче после обновления agy никто не увидит: agy просто
+    начнёт отвечать «Eligibility check failed», а причина будет лежать в
+    journalctl. Молча выходим, если уведомлять нечем.
+    """
+    try:
+        if sys.platform == "darwin":
+            # osascript принимает одну строку AppleScript; кавычки в тексте
+            # экранируем через json.dumps, он даёт валидный строковый литерал
+            subprocess.run(["osascript", "-e",
+                            f"display notification {json.dumps(body)} "
+                            f'with title "agpatch" '
+                            f"subtitle {json.dumps(summary)}"],
+                           capture_output=True, timeout=5)
+            return
+        if sys.platform.startswith("linux"):
+            r = subprocess.run(["notify-send", "-a", "agpatch", "-u", "critical",
+                                summary, body], capture_output=True, timeout=5)
+            if r.returncode == 0:
+                return
+    except (OSError, subprocess.SubprocessError):
+        pass
+    # последняя попытка — записать в stderr, его видно в журнале
+    print(f"ВНИМАНИЕ: {summary}. {body}", file=sys.stderr)
+
+
+def status_line(path, data, arch, found, syms):
+    """Одна строка для человека: что с патчем и включён ли автопатч."""
+    patched = [f for f in found if f.patched]
+    stock = [f for f in found if f.stock]
+    total = len(found)
+    if any(f.total != 1 for f in found):
+        # Сюда попадаем и после обновления agy, и на чужом файле. Это не
+        # «частичный патч», а «сигнатура не совпала» — и это важно различать.
+        state = "сигнатура не найдена (новая версия agy?)"
+    elif len(patched) == total:
+        state = "патч на месте"
+    elif len(stock) == total:
+        state = "НЕ пропатчен"
+    else:
+        state = f"патч частичный ({len(patched)} из {total})"
+    # Автозапуск настроен на конкретный путь (~/.local/bin/agy), поэтому для
+    # произвольного файла про него говорить нечего — иначе человек решит, что
+    # systemd патчит и этот бинарник.
+    try:
+        managed = os.path.realpath(path) == os.path.realpath(autodetect())
+    except SystemExit:
+        managed = False
+    tail = f" · автопатч {autostart_state()}" if managed else ""
+    return (f"{state}: {path} ({arch}, {len(data) // 1024 // 1024} МБ){tail}")
+
+
+def autostart_state():
+    """Включён ли автозапуск, коротко: 'включён', 'выключен', 'macOS', ..."""
+    try:
+        if sys.platform == "darwin":
+            r = subprocess.run(["launchctl", "print", f"gui/{os.getuid()}/io.github.agpatch"],
+                               capture_output=True, text=True, timeout=5)
+            return "включён (launchd)" if r.returncode == 0 else "выключен"
+        if sys.platform.startswith("linux"):
+            units = []
+            for u in ("agpatch.service", "agpatch.path"):
+                r = subprocess.run(["systemctl", "--user", "is-enabled", u],
+                                   capture_output=True, text=True, timeout=5)
+                units.append(r.stdout.strip() == "enabled")
+            return "включён (systemd)" if any(units) else "выключен"
+        if os.name == "nt":
+            r = subprocess.run(["schtasks", "/Query", "/TN", "agpatch"],
+                               capture_output=True, text=True)
+            return "включён (schtasks)" if r.returncode == 0 else "выключен"
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return "неизвестно"
+
+
 def announce_signature(path, say):
     msg = resign_macos(path)
     if msg:
@@ -859,7 +993,10 @@ def report(path, data, arch, fmt, found, syms, say):
     if not syms.ok:
         say("pclntab: не разобран — площадки ищутся по всему файлу (менее строго)")
     for f in found:
-        say(f"  {f.site.id:9} {f.site.desc:44} {f.state}")
+        # mode («по символам» / «по шаблону») печатаем сознательно: если
+        # pclntab перестанет разбираться, площадки тихо найдутся байтовыми
+        # шаблонами, и без этой пометки откат на менее строгий путь незаметен
+        say(f"  {f.site.id:9} {f.site.desc:44} {f.state:32} {f.mode}")
 
 
 def main():
@@ -872,7 +1009,19 @@ def main():
     ap.add_argument("--restore", action="store_true", help="снять патч")
     ap.add_argument("--quiet", action="store_true",
                     help="молчать, если патч уже на месте (для автопатча)")
+    ap.add_argument("--status", action="store_true",
+                    help="одна строка: пропатчен ли бинарник и включён ли автопатч")
+    ap.add_argument("--no-notify", action="store_true",
+                    help="не показывать уведомление при неудаче")
+    ap.add_argument("--print-path", action="store_true",
+                    help="напечатать найденный бинарник и выйти (для установщика)")
     args = ap.parse_args()
+
+    if args.print_path:
+        # install.sh подставляет этот путь в юниты, чтобы они следили ровно
+        # за тем файлом, который патчит сам инсталлятор
+        print(os.path.abspath(os.path.expanduser(args.path or autodetect())))
+        return 0
 
     path = os.path.abspath(os.path.expanduser(args.path or autodetect()))
     if not os.path.isfile(path):
@@ -889,13 +1038,23 @@ def main():
     say = (lambda *x: None) if args.quiet else print
     syms = GoSymbols(data)
     found = scan(data, arch, syms)
-    report(path, data, arch, fmt, found, syms, say)
+    # --status печатает ровно одну строку, поэтому отчёт не нужен
+    if not args.status:
+        report(path, data, arch, fmt, found, syms, say)
+
+    if args.status:
+        print(status_line(path, data, arch, found, syms))
+        return 0
 
     missing = [f.site.id for f in found if f.total != 1]
     if missing:
-        print(f"площадки не найдены однозначно: {missing}. Версия изменилась — "
-              f"нужна новая сигнатура (см. README). Файл не изменён.",
-              file=sys.stderr)
+        msg = (f"площадки не найдены однозначно: {missing}. Версия изменилась — "
+               f"нужна новая сигнатура (см. README). Файл не изменён.")
+        print(msg, file=sys.stderr)
+        # Тихо сломаться после обновления agy — худший исход: человек узнает
+        # об этом, только когда агент начнёт отвечать «Eligibility check failed»
+        if not args.no_notify:
+            notify("agy не пропатчен после обновления", msg)
         return 1
 
     if args.restore:

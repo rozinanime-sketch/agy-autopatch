@@ -48,6 +48,12 @@ case "${1:-}" in
         case "$(uname -s)" in
             Linux)  uninstall_linux ;;
             Darwin) uninstall_macos ;;
+            MINGW*|MSYS*|CYGWIN*|Windows_NT)
+                schtasks /Delete /F /TN agpatch >/dev/null 2>&1 || true
+                schtasks /Delete /F /TN agpatch-hourly >/dev/null 2>&1 || true
+                rm -f "$BIN/agpatch.cmd"
+                say "задачи schtasks удалены"
+                ;;
         esac
         say "agpatch удалён из $PATCHER"
         exit 0
@@ -72,6 +78,11 @@ else
     mv -f "$TMP" "$PATCHER"
 fi
 say "установлен патчер: $PATCHER"
+
+# Какой именно бинарник будет патчиться — тот же путь попадает в юниты,
+# иначе при нестандартном PREFIX/установке systemd следил бы не за тем файлом.
+AGY_PATH=$("$PATCHER" --print-path) || die "не удалось определить путь к agy"
+say "бинарник agy: $AGY_PATH"
 
 # Проверяем, что патчер видит бинарник и находит обе площадки.
 if ! "$PATCHER" --check; then
@@ -117,8 +128,8 @@ EOF
 Description=Следить за обновлением бинарника agy и перепатчивать
 
 [Path]
-PathChanged=%h/.local/bin/agy
-PathModified=%h/.local/bin/agy
+PathChanged=$AGY_PATH
+PathModified=$AGY_PATH
 Unit=agpatch.service
 
 [Install]
@@ -145,7 +156,7 @@ EOF
     <key>ProgramArguments</key>
     <array><string>$PATCHER</string><string>--quiet</string></array>
     <key>WatchPaths</key>
-    <array><string>$HOME/.local/bin/agy</string></array>
+    <array><string>$AGY_PATH</string></array>
     <key>RunAtLoad</key><true/>
     <key>StandardErrorPath</key><string>$HOME/Library/Logs/agpatch.log</string>
 </dict>
@@ -155,6 +166,23 @@ EOF
         launchctl bootstrap "gui/$(id -u)" "$LAUNCHD/$LABEL.plist"
         say "launchd: агент $LABEL загружен"
         say "macOS переподпишет бинарник автоматически (codesign --sign -)"
+        ;;
+    MINGW*|MSYS*|CYGWIN*|Windows_NT)
+        # Планировщик заданий не запускает файл без расширения, поэтому рядом
+        # кладём .cmd-обёртку, которая вызывает тот же патчер через python.
+        cat > "$BIN/agpatch.cmd" <<EOF
+@echo off
+python "$(cygpath -w "$PATCHER")" --quiet %*
+EOF
+        WRAP=$(cygpath -w "$BIN/agpatch.cmd")
+        # ONLOGON — при входе пользователя; HOURLY — страховка, потому что
+        # аналога systemd path-юнита в Windows без отдельного демона нет
+        schtasks /Create /F /TN agpatch /SC ONLOGON /RL LIMITED \
+            /TR "\"$WRAP\"" >/dev/null 2>&1 || \
+            die "не удалось создать задачу schtasks — запускайте вручную: $PATCHER --quiet"
+        schtasks /Create /F /TN agpatch-hourly /SC HOURLY /RL LIMITED \
+            /TR "\"$WRAP\"" >/dev/null 2>&1 || true
+        say "schtasks: задачи agpatch (при входе) и agpatch-hourly (раз в час)"
         ;;
     *)
         say "Автозапуск для $(uname -s) не настроен — запускайте вручную: $PATCHER --quiet"
