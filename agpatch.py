@@ -1259,7 +1259,23 @@ def report(path, data, arch, fmt, found, syms, say):
         say(f"  {f.site.id:9} {f.site.desc:44} {f.state:32} {f.mode}")
 
 
+def _force_utf8_console():
+    """Не падать на кириллице в консоли Windows.
+
+    В Windows stdout по умолчанию — cp1252 (или cp866 в русской локали), и
+    любой print с кириллицей бросает UnicodeEncodeError: программа падала
+    ещё до того, как что-то сделала. Переводим оба потока в utf-8, а там,
+    где консоль не умеет utf-8, — заменяем непечатаемое, но не падаем.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError, OSError):
+            pass
+
+
 def main():
+    _force_utf8_console()
     ap = argparse.ArgumentParser(
         description="Патч клиентских проверок региона в Antigravity CLI (agy). "
                     "Linux/macOS/Windows, x86-64 и ARM64.")

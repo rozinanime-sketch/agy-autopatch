@@ -259,6 +259,9 @@ ARM64 — `ldrb w2,[x0,#8] ; tbnz w2,#0,<good>` → `mov w2,#1 ; tbnz ...`.
 python3 -m unittest discover -s tests -v
 ```
 
+Нужен Python 3.8+ и только стандартная библиотека. Тесты гоняются в CI на
+Linux, macOS и Windows (Python 3.11 и 3.13) — см. `.github/workflows/tests.yml`.
+
 Настоящий agy для тестов не нужен: `tests/synth.py` собирает в памяти
 маленькие ELF, PE и Mach-O с площадками внутри (байты сняты с реального
 бинарника 1.5.22 и сверены с дизассемблером). Проверяется разбор всех

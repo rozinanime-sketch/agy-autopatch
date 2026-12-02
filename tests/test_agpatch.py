@@ -586,6 +586,18 @@ class TestCli(Tmp):
         self.assertIn("не найдены", r.stderr)
         self.assertEqual(open(path, "rb").read(), broken)
 
+    def test_kyrillic_output_survives_a_cp1252_console(self):
+        # Windows по умолчанию отдаёт cp1252, и print с кириллицей падал
+        # с UnicodeEncodeError ещё до начала работы.
+        path = self.write("agy", synth.build_x64("elf"))
+        env = dict(os.environ, PYTHONIOENCODING="cp1252")
+        r = subprocess.run(
+            [sys.executable, os.path.join(ROOT, "agpatch.py"), path, "--check"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            env=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("UnicodeEncodeError", r.stderr)
+
     def test_status_reports_patched(self):
         data = synth.build_x64("elf")
         path = self.write("agy", data)
