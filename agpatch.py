@@ -483,14 +483,26 @@ def _macho_text(data):
                 o = off + seg_head + i * sect_size
                 # нужна именно секция __text: у сегмента __TEXT fileoff другой
                 if data[o:o + 16].rstrip(b"\0") == b"__text":
-                    # sectname/segname (0x00, по 16 байт), addr 0x20 (8),
-                    # size 0x28 (8), offset 0x30 (4) — одинаково в обоих классах
-                    foff = struct.unpack_from("<I", data, o + 48)[0]
-                    size2 = struct.unpack_from("<Q", data, o + 40)[0]
+                    # sectname/segname занимают по 16 байт в обоих классах, а
+                    # дальше раскладка расходится:
+                    #   section     addr 0x20 (4), size 0x24 (4), offset 0x28 (4)
+                    #   section_64  addr 0x20 (8), size 0x28 (8), offset 0x30 (4)
+                    # Читать 32-битную запись по 64-битным смещениям значило бы
+                    # взять старшую половину addr как size и чужое поле как
+                    # offset — «правдоподобное» смещение в середину файла.
+                    if is64:
+                        addr_fmt, addr_at = "<Q", 32
+                        size_fmt, size_at = "<Q", 40
+                    else:
+                        addr_fmt, addr_at = "<I", 32
+                        size_fmt, size_at = "<I", 36
+                    foff = struct.unpack_from("<I", data, o + (48 if is64 else 40))[0]
+                    size2 = struct.unpack_from(size_fmt, data, o + size_at)[0]
                     if size2 == 0 or foff + size2 > len(data):
                         return None
                     return (foff,
-                            struct.unpack_from("<Q", data, o + 32)[0], size2)
+                            struct.unpack_from(addr_fmt, data, o + addr_at)[0],
+                            size2)
         off += size
     return None
 
@@ -516,6 +528,12 @@ class GoSymbols:
     def __init__(self, data):
         self.d = data
         self.ok = False
+        # Значения по умолчанию обязательны: если таблица отвергнута, ok
+        # остаётся False, но name() и body() всё равно должны отвечать пусто,
+        # а не падать с AttributeError на отсутствующем поле.
+        self.nfunc = 0
+        self.functab = 0
+        self.namebase = 0
         bounds = text_bounds(data)
         if not bounds:
             return

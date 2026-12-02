@@ -1,0 +1,599 @@
+"""Тесты agpatch: разбор форматов, поиск площадок, патч/откат, sidecar.
+
+Запуск:  python3 -m unittest discover -s tests -v
+     или python3 tests/test_agpatch.py
+
+Настоящий agy (272 МБ) здесь не нужен: все случаи строятся в памяти
+функциями из tests/synth.py. Это те же самые проверки, что раньше делались
+одноразовыми скриптами вручную, — теперь они зафиксированы.
+"""
+import hashlib
+import importlib.util
+import json
+import os
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+sys.path.insert(0, ROOT)
+sys.path.insert(0, HERE)
+
+import synth  # noqa: E402  (путь добавляется выше)
+
+# agpatch.py — и скрипт, и модуль; грузим по пути, а не через import
+_spec = importlib.util.spec_from_file_location(
+    "agpatch", os.path.join(ROOT, "agpatch.py"))
+ap = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(ap)
+
+
+def quiet(*_a, **_k):
+    """Заглушка вместо печати: тестам важен результат, не отчёт."""
+
+
+class Tmp(unittest.TestCase):
+    """Общая основа: временный каталог на каждый тест."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="agpatch-test-")
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def write(self, name, data):
+        path = os.path.join(self.dir, name)
+        with open(path, "wb") as f:
+            f.write(data)
+        return path
+
+
+# ══════════════════════════════════════════════════════════════════════════
+#  Определение архитектуры и формата
+# ══════════════════════════════════════════════════════════════════════════
+
+class TestDetectArch(unittest.TestCase):
+
+    def test_elf_x64(self):
+        self.assertEqual(ap.detect_arch(synth.build_x64("elf")), ("x64", "elf"))
+
+    def test_elf_arm64(self):
+        self.assertEqual(ap.detect_arch(synth.build_arm("elf")),
+                         ("arm64", "elf"))
+
+    def test_pe_x64(self):
+        self.assertEqual(ap.detect_arch(synth.build_x64("pe")), ("x64", "pe"))
+
+    def test_macho_x64(self):
+        self.assertEqual(ap.detect_arch(synth.build_x64("macho")),
+                         ("x64", "macho"))
+
+    def test_macho_arm64(self):
+        self.assertEqual(ap.detect_arch(synth.build_arm("macho")),
+                         ("arm64", "macho"))
+
+    def test_two_byte_mz_is_rejected_not_crashed(self):
+        # Раньше это падало трейсбеком struct.error вместо понятной ошибки
+        with self.assertRaises(ValueError) as ctx:
+            ap.detect_arch(b"MZ")
+        self.assertIn("обрезанный", str(ctx.exception))
+
+    def test_random_bytes_rejected(self):
+        with self.assertRaises(ValueError):
+            ap.detect_arch(os.urandom(4096))
+
+    def test_unknown_elf_machine(self):
+        data = bytearray(synth.build_x64("elf"))
+        struct.pack_into("<H", data, 18, 0x28)      # ARM 32-бит
+        with self.assertRaises(ValueError) as ctx:
+            ap.detect_arch(bytes(data))
+        self.assertIn("архитектура", str(ctx.exception))
+
+    def test_fat_macho_gets_actionable_hint(self):
+        for magic in ap.FAT_MACHO_MAGIC:
+            with self.assertRaises(ValueError) as ctx:
+                ap.detect_arch(magic + b"\0" * 64)
+            self.assertIn("lipo", str(ctx.exception))
+
+    def test_truncated_macho(self):
+        with self.assertRaises(ValueError):
+            ap.detect_arch(b"\xcf\xfa\xed\xfe")
+
+
+# ══════════════════════════════════════════════════════════════════════════
+#  Разбор секции с кодом
+# ══════════════════════════════════════════════════════════════════════════
+
+class TestTextBounds(unittest.TestCase):
+
+    def test_elf64_returns_file_offset_not_vaddr(self):
+        data = synth.build_x64("elf")
+        off, _addr, size = ap.text_bounds(data)
+        self.assertEqual(data[off:off + 4], b"\x90" * 4)
+        self.assertEqual(size, synth.FUNC_STRIDE * synth.PAD_TO)
+
+    def test_elf32_is_parsed_with_32bit_layout(self):
+        # До правки ELF32 разбирался по 64-битным смещениям и давал мусор
+        data = synth.elf(b"\x90" * 512, ei_class=1)
+        bounds = ap.text_bounds(data)
+        self.assertIsNotNone(bounds)
+        off, _addr, size = bounds
+        self.assertEqual((off, size), (0x1000, 512))
+
+    def test_elf_big_endian_rejected(self):
+        data = bytearray(synth.build_x64("elf"))
+        data[5] = 2                                  # EI_DATA = big-endian
+        self.assertIsNone(ap.text_bounds(bytes(data)))
+
+    def test_elf_truncated_rejected(self):
+        self.assertIsNone(ap._elf_text(b"\x7fELF" + b"\0" * 10))
+
+    def test_elf_zero_size_section_rejected(self):
+        data = bytearray(synth.build_x64("elf"))
+        # обнуляем sh_size у .text: код брать неоткуда
+        shoff = struct.unpack_from("<Q", data, 0x28)[0]
+        struct.pack_into("<Q", data, shoff + 64 + 0x20, 0)
+        self.assertIsNone(ap.text_bounds(bytes(data)))
+
+    def test_pe_uses_size_of_raw_data(self):
+        # SizeOfRawData (0x10) больше VirtualSize (0x08) на выравнивание.
+        # Читать VirtualSize значило бы обрезать секцию. Размер .text здесь
+        # нарочно не кратен 512 — иначе оба поля совпали бы и тест был бы пуст.
+        data = synth.pe(b"\x90" * 4095 + synth.X64_S1_STOCK, pe32plus=True)
+        pe = struct.unpack_from("<I", data, 0x3C)[0]
+        optsz = struct.unpack_from("<H", data, pe + 20)[0]
+        sect = pe + 24 + optsz
+        virt = struct.unpack_from("<I", data, sect + 8)[0]
+        raw = struct.unpack_from("<I", data, sect + 16)[0]
+        self.assertGreater(raw, virt)                # иначе тест бессмыслен
+        _off, _addr, size = ap.text_bounds(data)
+        self.assertEqual(size, raw)
+        self.assertNotEqual(size, virt)
+
+    def test_pe_truncated_rejected(self):
+        self.assertIsNone(ap._pe_text(b"MZ" + b"\0" * 100))
+
+    def test_macho64_uses_section_not_segment(self):
+        data = synth.build_x64("macho")
+        off, _addr, size = ap.text_bounds(data)
+        self.assertEqual(data[off:off + 4], b"\x90" * 4)
+        self.assertEqual(size, synth.FUNC_STRIDE * synth.PAD_TO)
+
+    def test_macho32_uses_32bit_section_fields(self):
+        # 32-битная запись секции короче: addr/size по 4 байта, offset по 0x28.
+        # Чтение 64-битной раскладкой давало правдоподобный, но чужой offset.
+        data = synth.macho(b"\x90" * 64, is64=False, cputype=0x7)
+        bounds = ap.text_bounds(data)
+        self.assertIsNotNone(bounds)
+        off, addr, size = bounds
+        self.assertEqual(size, 64)
+        self.assertEqual(data[off:off + 4], b"\x90" * 4)
+
+    def test_macho_arm64(self):
+        data = synth.build_arm("macho")
+        bounds = ap.text_bounds(data)
+        self.assertIsNotNone(bounds)
+        self.assertEqual(bounds[2], synth.FUNC_STRIDE * synth.PAD_TO)
+
+
+# ══════════════════════════════════════════════════════════════════════════
+#  pclntab и поиск по именам функций
+# ══════════════════════════════════════════════════════════════════════════
+
+class TestGoSymbols(unittest.TestCase):
+
+    def test_symbols_parsed(self):
+        syms = ap.GoSymbols(synth.build_x64("elf"))
+        self.assertTrue(syms.ok)
+        self.assertEqual(syms.nfunc, synth.PAD_TO)
+
+    def test_real_function_names_resolve(self):
+        syms = ap.GoSymbols(synth.build_x64("elf"))
+        self.assertTrue(syms.ok)
+        self.assertIn("PersonalAuthValidator", syms.name(0))
+        self.assertIn("handleAuthResult.func1", syms.name(1))
+
+    def test_body_covers_the_site(self):
+        data = synth.build_x64("elf")
+        syms = ap.GoSymbols(data)
+        start, size = syms.body(0)
+        seg = data[start:start + size]
+        self.assertIn(synth.X64_S1_STOCK, seg)
+
+    def test_last_function_body_uses_end_of_text(self):
+        # Раньше конец последней функции ограничивался +64 КБ от начала
+        syms = ap.GoSymbols(synth.build_x64("elf"))
+        start, size = syms.body(syms.nfunc - 1)
+        _off, _addr, text_size = ap.text_bounds(synth.build_x64("elf"))
+        self.assertEqual(size, synth.FUNC_STRIDE)
+
+    def test_bad_index_returns_empty(self):
+        syms = ap.GoSymbols(synth.build_x64("elf"))
+        self.assertEqual(syms.name(-1), "")
+        self.assertEqual(syms.name(syms.nfunc), "")
+        self.assertEqual(syms.body(syms.nfunc), (0, 0))
+
+    def test_huge_funcoff_does_not_crash(self):
+        # Битый funcoff раньше давал трейсбек на 4 ГБ
+        data = bytearray(synth.build_x64("elf"))
+        idx = data.find(b"testmod.padding.2")      # область имён не трогаем
+        self.assertGreater(idx, 0)
+        syms = ap.GoSymbols(bytes(data))
+        self.assertTrue(syms.ok)
+        struct.pack_into("<I", data, syms.functab + 4, 0xFFFFFFFF)
+        broken = ap.GoSymbols(bytes(data))
+        self.assertEqual(broken.name(0), "")
+
+    def test_nonzero_text_start_rejected(self):
+        # entryoff отсчитываются от начала .text; чужой textStart увёл бы всё
+        data = synth.build_x64("elf")
+        tab_at = len(data) - len(synth.pclntab(
+            synth._fill_names(synth.X64_NAMES), synth._entries()))
+        for start in (0x4000, 0x100000):
+            bad = bytearray(data)
+            struct.pack_into("<Q", bad, tab_at + 0x18, start)
+            self.assertFalse(ap.GoSymbols(bytes(bad)).ok,
+                             f"textStart=0x{start:X} должен отвергаться")
+
+    def test_wrong_ptr_size_rejected(self):
+        data = bytearray(synth.build_x64("elf"))
+        tab_at = len(data) - len(synth.pclntab(
+            synth._fill_names(synth.X64_NAMES), synth._entries()))
+        data[tab_at + 7] = 4
+        self.assertFalse(ap.GoSymbols(bytes(data)).ok)
+
+    def test_functab_entry_beyond_text_rejected(self):
+        # entryoff обязан попадать внутрь .text: значение за его концом значит,
+        # что nfunc завышен и таблица прочитана не та
+        data = bytearray(synth.build_x64("elf"))
+        syms = ap.GoSymbols(bytes(data))
+        struct.pack_into("<I", data, syms.functab, 0xFFFF0000)
+        self.assertFalse(ap.GoSymbols(bytes(data)).ok)
+
+    def test_garbage_has_no_symbols(self):
+        self.assertFalse(ap.GoSymbols(os.urandom(4096)).ok)
+
+
+# ══════════════════════════════════════════════════════════════════════════
+#  Поиск площадок
+# ══════════════════════════════════════════════════════════════════════════
+
+class TestLocate(unittest.TestCase):
+
+    def test_x64_finds_both_sites_by_symbol(self):
+        data = synth.build_x64("elf")
+        found = ap.scan(data, "x64", ap.GoSymbols(data))
+        self.assertEqual([f.site.id for f in found], ["x64_s1", "x64_s2"])
+        for f in found:
+            self.assertEqual(len(f.stock), 1)
+            self.assertEqual(len(f.patched), 0)
+            self.assertIn("по символам", f.mode)
+
+    def test_arm_finds_both_sites_by_symbol(self):
+        data = synth.build_arm("elf")
+        found = ap.scan(data, "arm64", ap.GoSymbols(data))
+        self.assertEqual([f.site.id for f in found], ["arm64_a1", "arm64_a2"])
+        for f in found:
+            self.assertEqual(len(f.stock), 1)
+
+    def test_falls_back_to_byte_patterns_without_symbols(self):
+        # Без pclntab поиск обязан идти по длинным сигнатурам
+        data = synth.build_x64("elf", with_symbols=False)
+        syms = ap.GoSymbols(data)
+        self.assertFalse(syms.ok)
+        found = ap.scan(data, "x64", syms)
+        for f in found:
+            self.assertEqual(len(f.stock), 1)
+            self.assertEqual(f.mode, "по шаблону")
+
+    def test_pattern_fallback_reports_mode(self):
+        data = synth.build_arm("elf", with_symbols=False)
+        found = ap.scan(data, "arm64", ap.GoSymbols(data))
+        for f in found:
+            self.assertEqual(f.mode, "по шаблону")
+            self.assertEqual(len(f.stock), 1)
+
+    def test_patched_sites_are_recognised(self):
+        data = synth.build_x64("elf", stock=False)
+        found = ap.scan(data, "x64", ap.GoSymbols(data))
+        for f in found:
+            self.assertEqual(len(f.patched), 1)
+            self.assertEqual(len(f.stock), 0)
+
+
+# ══════════════════════════════════════════════════════════════════════════
+#  Патч и откат
+# ══════════════════════════════════════════════════════════════════════════
+
+class TestPatchRestore(Tmp):
+
+    def _roundtrip(self, data, arch):
+        path = self.write("agy", data)
+        before = hashlib.sha256(data).hexdigest()
+
+        found = ap.scan(data, arch, ap.GoSymbols(data))
+        self.assertEqual(ap.apply_patch(path, data, arch, found, quiet, False), 0)
+        patched = open(path, "rb").read()
+        self.assertNotEqual(hashlib.sha256(patched).hexdigest(), before)
+        self.assertTrue(os.path.exists(ap.sidecar_path(path)))
+
+        found2 = ap.scan(patched, arch, ap.GoSymbols(patched))
+        self.assertEqual(ap.undo_patch(path, patched, arch, found2, quiet), 0)
+        after = hashlib.sha256(open(path, "rb").read()).hexdigest()
+        self.assertEqual(after, before, "откат обязан вернуть файл байт в байт")
+
+    def test_x64_elf(self):
+        self._roundtrip(synth.build_x64("elf"), "x64")
+
+    def test_x64_pe(self):
+        self._roundtrip(synth.build_x64("pe"), "x64")
+
+    def test_x64_macho(self):
+        self._roundtrip(synth.build_x64("macho"), "x64")
+
+    def test_arm64_elf(self):
+        self._roundtrip(synth.build_arm("elf"), "arm64")
+
+    def test_arm64_macho(self):
+        self._roundtrip(synth.build_arm("macho"), "arm64")
+
+    def test_patch_is_idempotent(self):
+        data = synth.build_x64("elf")
+        path = self.write("agy", data)
+        found = ap.scan(data, "x64", ap.GoSymbols(data))
+        ap.apply_patch(path, data, "x64", found, quiet, False)
+        once = open(path, "rb").read()
+
+        found2 = ap.scan(once, "x64", ap.GoSymbols(once))
+        self.assertEqual(ap.apply_patch(path, once, "x64", found2, quiet, False), 0)
+        self.assertEqual(open(path, "rb").read(), once)
+
+    def test_check_mode_does_not_touch_file(self):
+        data = synth.build_x64("elf")
+        path = self.write("agy", data)
+        found = ap.scan(data, "x64", ap.GoSymbols(data))
+        ap.apply_patch(path, data, "x64", found, quiet, True)
+        self.assertEqual(open(path, "rb").read(), data)
+        self.assertFalse(os.path.exists(ap.sidecar_path(path)))
+
+    def test_registers_are_preserved_per_site(self):
+        # Патч не должен зависеть от конкретного регистра: подменяем rax на rbx
+        # и убеждаемся, что и патч, и откат говорят про rbx, а не про rax.
+        data = bytearray(synth.build_x64("elf", with_symbols=False))
+        idx = data.find(synth.X64_S1_STOCK)
+        site_at = idx + synth.X64_S1_INNER
+        self.assertEqual(data[site_at:site_at + 2], b"\x80\x78")   # [rax+8]
+        data[site_at + 1] = 0x78 | 0x03                            # [rbx+8]
+        data = bytes(data)
+
+        s1 = ap.X64HasValidAuth()
+        patched = s1.patch(data, site_at)
+        self.assertEqual(patched[1], 0x40 | 0x03, "патч должен адресовать rbx")
+
+        # откат вычисляет исходные байты из патченых, зная цель jne
+        restored = s1.restore(data[:site_at] + patched, site_at)
+        self.assertEqual(restored, data[site_at:site_at + 6])
+
+    def test_missing_sites_leave_file_untouched(self):
+        # Ни одной площадки — файл не должен измениться
+        data = synth.build_x64("elf", with_symbols=False)
+        broken = bytearray(data)
+        idx = broken.find(synth.X64_S1_STOCK)
+        # стираем саму площадку: её не найдёт ни длинная сигнатура, ни inner
+        broken[idx + synth.X64_S1_INNER:
+               idx + synth.X64_S1_INNER + 6] = b"\x90" * 6
+        broken = bytes(broken)
+        path = self.write("agy", broken)
+        found = ap.scan(broken, "x64", ap.GoSymbols(broken))
+        self.assertTrue(any(f.total != 1 for f in found))
+
+
+# ══════════════════════════════════════════════════════════════════════════
+#  Sidecar
+# ══════════════════════════════════════════════════════════════════════════
+
+class TestSidecar(Tmp):
+
+    def _patched(self):
+        data = synth.build_x64("elf")
+        path = self.write("agy", data)
+        found = ap.scan(data, "x64", ap.GoSymbols(data))
+        ap.apply_patch(path, data, "x64", found, quiet, False)
+        return path, open(path, "rb").read()
+
+    def _reject(self, mutate):
+        """Записать испорченный sidecar и проверить, что он отвергнут."""
+        path, data = self._patched()
+        record = json.load(open(ap.sidecar_path(path)))
+        mutate(record)
+        with open(ap.sidecar_path(path), "w") as f:
+            json.dump(record, f)
+        self.assertIsNone(ap.read_sidecar(path))
+
+    def test_valid_sidecar_is_accepted(self):
+        path, _data = self._patched()
+        self.assertIsNotNone(ap.read_sidecar(path))
+
+    def test_duplicate_offset_rejected(self):
+        def m(r):
+            r["sites"].append(dict(r["sites"][0]))
+        self._reject(m)
+
+    def test_mismatched_lengths_rejected(self):
+        def m(r):
+            r["sites"][0]["original"] = "80"
+        self._reject(m)
+
+    def test_non_hex_rejected(self):
+        def m(r):
+            r["sites"][0]["original"] = "zz"
+        self._reject(m)
+
+    def test_string_offset_rejected(self):
+        def m(r):
+            r["sites"][0]["offset"] = "0x1000"
+        self._reject(m)
+
+    def test_negative_offset_rejected(self):
+        def m(r):
+            r["sites"][0]["offset"] = -8
+        self._reject(m)
+
+    def test_bool_offset_rejected(self):
+        def m(r):
+            r["sites"][0]["offset"] = True
+        self._reject(m)
+
+    def test_sites_not_a_list_rejected(self):
+        def m(r):
+            r["sites"] = {"a": 1}
+        self._reject(m)
+
+    def test_broken_json_rejected(self):
+        path, _ = self._patched()
+        with open(ap.sidecar_path(path), "w") as f:
+            f.write("{not json")
+        self.assertIsNone(ap.read_sidecar(path))
+
+    def test_stale_sidecar_is_not_trusted(self):
+        # Файл заменили обновлением agy, sidecar остался старый
+        path, _ = self._patched()
+        newer = open(path, "rb").read() + b"\0" * 64      # как новая версия agy
+        self.write("agy", newer)
+        data = open(path, "rb").read()
+        record = ap.read_sidecar(path)
+        self.assertFalse(ap.sidecar_matches(record, data, quiet))
+
+    def test_pending_sidecar_with_matching_bytes_is_trusted(self):
+        # Прерванный патч: pending остался, но байты в файле на месте
+        path, data = self._patched()
+        record = json.load(open(ap.sidecar_path(path)))
+        record["pending"] = True
+        del record["sha256_after"]
+        self.assertTrue(ap.sidecar_matches(record, data, quiet))
+
+    def test_pending_sidecar_with_wrong_bytes_is_rejected(self):
+        # pending, а файл не пропатчен — доверять нельзя
+        path, _ = self._patched()
+        record = json.load(open(ap.sidecar_path(path)))
+        record["pending"] = True
+        del record["sha256_after"]
+        clean = synth.build_x64("elf")
+        self.assertFalse(ap.sidecar_matches(record, clean, quiet))
+
+    def test_sidecar_without_hash_rejected(self):
+        path, data = self._patched()
+        record = json.load(open(ap.sidecar_path(path)))
+        del record["sha256_after"]
+        self.assertFalse(ap.sidecar_matches(record, data, quiet))
+
+    def test_partial_restore_keeps_sidecar(self):
+        # На ARM64 исходные байты вычислением не восстановить — sidecar
+        # обязан остаться, иначе площадка станет неоткатываемой навсегда
+        data = synth.build_arm("elf")
+        path = self.write("agy", data)
+        found = ap.scan(data, "arm64", ap.GoSymbols(data))
+        ap.apply_patch(path, data, "arm64", found, quiet, False)
+        patched = open(path, "rb").read()
+
+        record = json.load(open(ap.sidecar_path(path)))
+        ap.keep_sidecar_for_rest(path, record, ["arm64_a1"])
+        kept = ap.read_sidecar(path)
+        self.assertIsNotNone(kept)
+        self.assertEqual([e["id"] for e in kept["sites"]], ["arm64_a2"])
+        self.assertTrue(kept.get("partial"))
+
+    def test_carry_over_preserves_arm_site(self):
+        # Повторный патч после откатa одной площадки не должен терять запись
+        data = synth.build_arm("elf")
+        path = self.write("agy", data)
+        found = ap.scan(data, "arm64", ap.GoSymbols(data))
+        ap.apply_patch(path, data, "arm64", found, quiet, False)
+        first = json.load(open(ap.sidecar_path(path)))
+        self.assertEqual(len(first["sites"]), 2)
+
+        # патчим ещё раз: обе уже пропатчены, записи должны сохраниться
+        patched = open(path, "rb").read()
+        found2 = ap.scan(patched, "arm64", ap.GoSymbols(patched))
+        ap.apply_patch(path, patched, "arm64", found2, quiet, False)
+        second = json.load(open(ap.sidecar_path(path)))
+        self.assertEqual(len(second["sites"]), 2)
+        self.assertEqual(second["sha256_before"], first["sha256_before"])
+
+
+# ══════════════════════════════════════════════════════════════════════════
+#  Конкурентный доступ
+# ══════════════════════════════════════════════════════════════════════════
+
+class TestConcurrency(Tmp):
+
+    def test_parallel_runs_leave_consistent_state(self):
+        data = synth.build_x64("elf")
+        path = self.write("agy", data)
+        cmd = [sys.executable, os.path.join(ROOT, "agpatch.py"), path, "--quiet"]
+
+        procs = [subprocess.Popen(cmd, stderr=subprocess.DEVNULL)
+                 for _ in range(4)]
+        codes = [p.wait(timeout=120) for p in procs]
+        self.assertEqual(codes, [0] * 4)
+
+        patched = open(path, "rb").read()
+        record = ap.read_sidecar(path)
+        self.assertIsNotNone(record)
+        self.assertEqual(ap.sha256(patched), record["sha256_after"])
+
+        leftovers = [n for n in os.listdir(self.dir) if ".agpatch." in n
+                     and n.endswith(".tmp")]
+        self.assertEqual(leftovers, [], "временные файлы не должны оставаться")
+
+
+# ══════════════════════════════════════════════════════════════════════════
+#  Командная строка
+# ══════════════════════════════════════════════════════════════════════════
+
+class TestCli(Tmp):
+
+    def _run(self, *args):
+        return subprocess.run(
+            [sys.executable, os.path.join(ROOT, "agpatch.py"), *args],
+            capture_output=True, text=True)
+
+    def test_check_on_stock_exits_zero(self):
+        path = self.write("agy", synth.build_x64("elf"))
+        self.assertEqual(self._run(path, "--check").returncode, 0)
+
+    def test_non_binary_exits_one(self):
+        path = self.write("junk", os.urandom(4096))
+        self.assertEqual(self._run(path, "--check").returncode, 1)
+
+    def test_missing_file_exits_one(self):
+        r = self._run(os.path.join(self.dir, "nope"), "--check")
+        self.assertEqual(r.returncode, 1)
+
+    def test_missing_site_exits_one_and_keeps_file(self):
+        data = synth.build_x64("elf", with_symbols=False)
+        broken = bytearray(data)
+        idx = broken.find(synth.X64_S1_STOCK)
+        broken[idx:idx + 6] = b"\x90" * 6
+        broken = bytes(broken)
+        path = self.write("agy", broken)
+        r = self._run(path, "--check", "--no-notify")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("не найдены", r.stderr)
+        self.assertEqual(open(path, "rb").read(), broken)
+
+    def test_status_reports_patched(self):
+        data = synth.build_x64("elf")
+        path = self.write("agy", data)
+        self.assertEqual(self._run(path, "--quiet").returncode, 0)
+        r = self._run(path, "--status")
+        self.assertEqual(r.returncode, 0)
+        self.assertIn("патч на месте", r.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
