@@ -35,6 +35,7 @@ windows_arm64 — по одной площадке каждого вида, ци
 """
 import argparse
 import hashlib
+import itertools
 import json
 import os
 import re
@@ -379,41 +380,69 @@ def _elf_text(data):
 
 
 def _pe_text(data):
+    if len(data) < 0x40:
+        return None
     pe = struct.unpack_from("<I", data, 0x3C)[0]
-    if data[pe:pe + 4] != b"PE\0\0":
+    if pe + 24 > len(data) or data[pe:pe + 4] != b"PE\0\0":
         return None
     nsec = struct.unpack_from("<H", data, pe + 6)[0]
     optsz = struct.unpack_from("<H", data, pe + 20)[0]
+    if nsec == 0 or nsec > 96:          # больше секций, чем бывает у Go-бинаря
+        return None
     opt = pe + 24
+    if opt + optsz > len(data) or optsz < 64:
+        return None
     magic = struct.unpack_from("<H", data, opt)[0]
-    base = (struct.unpack_from("<Q", data, opt + 24)[0] if magic == 0x20B
-            else struct.unpack_from("<I", data, opt + 28)[0])
+    if magic == 0x20B:                  # PE32+
+        base = struct.unpack_from("<Q", data, opt + 24)[0]
+    elif magic == 0x10B:                # PE32
+        base = struct.unpack_from("<I", data, opt + 28)[0]
+    else:
+        return None
+    sec = opt + optsz
+    if sec + nsec * 40 > len(data):
+        return None
     for i in range(nsec):
-        o = opt + optsz + i * 40
+        o = sec + i * 40
         if data[o:o + 8].rstrip(b"\0") == b".text":
-            return (struct.unpack_from("<I", data, o + 20)[0],           # raw
-                    base + struct.unpack_from("<I", data, o + 12)[0],    # VA
-                    struct.unpack_from("<I", data, o + 8)[0])            # size
+            raw = struct.unpack_from("<I", data, o + 20)[0]
+            size = struct.unpack_from("<I", data, o + 8)[0]
+            if size == 0 or raw + size > len(data):
+                return None
+            return (raw, base + struct.unpack_from("<I", data, o + 12)[0], size)
     return None
 
 
 def _macho_text(data):
+    if len(data) < 32:
+        return None
     ncmds = struct.unpack_from("<I", data, 16)[0]
+    if ncmds == 0 or ncmds > 4096:
+        return None
     off = 32
     for _ in range(ncmds):
+        if off + 8 > len(data):
+            return None
         cmd = struct.unpack_from("<I", data, off)[0]
         size = struct.unpack_from("<I", data, off + 4)[0]
-        if size == 0:
+        if size < 8 or off + size > len(data):
             return None
         if cmd == 0x19:                                  # LC_SEGMENT_64
+            if size < 72:
+                return None
             nsects = struct.unpack_from("<I", data, off + 64)[0]
+            if nsects > 512 or off + 72 + nsects * 80 > len(data):
+                return None
             for i in range(nsects):
                 o = off + 72 + i * 80
                 # нужна именно секция __text: у сегмента __TEXT fileoff другой
                 if data[o:o + 16].rstrip(b"\0") == b"__text":
-                    return (struct.unpack_from("<I", data, o + 48)[0],
-                            struct.unpack_from("<Q", data, o + 32)[0],
-                            struct.unpack_from("<Q", data, o + 40)[0])
+                    foff = struct.unpack_from("<I", data, o + 48)[0]
+                    size2 = struct.unpack_from("<Q", data, o + 40)[0]
+                    if size2 == 0 or foff + size2 > len(data):
+                        return None
+                    return (foff,
+                            struct.unpack_from("<Q", data, o + 32)[0], size2)
         off += size
     return None
 
@@ -463,9 +492,10 @@ class GoSymbols:
             if functab + nfunc * 8 > len(data):
                 continue
             # таблица обязана быть монотонной по смещениям, иначе бинарный
-            # поиск в who() выдаст чужую функцию: сравниваем выборку, чтобы
-            # не сканировать 200 тысяч записей на каждой проверке
-            if not self._looks_sorted(functab, nfunc):
+            # поиск в who() выдаст чужую функцию. Проверяем ВСЮ таблицу:
+            # 200 тысяч записей — это ~60 мс, тогда как сам разбор файла
+            # занимает секунду, экономить тут нечего
+            if not self._is_sorted(functab, nfunc):
                 continue
             self.nfunc = nfunc
             self.functab = functab
@@ -473,20 +503,21 @@ class GoSymbols:
             self.ok = True
             return
 
-    def _looks_sorted(self, functab, nfunc, probes=64):
-        """Быстрая проверка, что таблица функций отсортирована по смещению."""
-        step = max(1, nfunc // probes)
+    def _is_sorted(self, functab, nfunc):
+        """Таблица функций строго отсортирована по смещению.
+
+        Читаем одним срезом и распаковываем разом: по одной записи то же
+        самое заняло бы втрое дольше."""
+        try:
+            raw = struct.unpack_from(f"<{nfunc * 8}I", self.d, functab)
+        except struct.error:
+            return False
         prev = -1
-        i = 0
-        while i < nfunc:
-            try:
-                cur = struct.unpack_from("<I", self.d, functab + i * 8)[0]
-            except struct.error:
-                return False
+        for k in range(0, nfunc * 8, 2):       # только поля entryoff
+            cur = raw[k]
             if cur < prev:
                 return False
             prev = cur
-            i += step
         return True
 
     def _entry(self, i):
@@ -541,14 +572,36 @@ def sidecar_path(path):
     return path + SIDECAR_SUFFIX
 
 
+_TMP_SEQ = itertools.count()
+
+
+def _temp_beside(path):
+    """Уникальное имя рядом с файлом: один каталог — значит rename атомарен.
+
+    Фиксированное имя (.agpatch.tmp) ломается, если автопатч сработал по
+    таймеру и по path-юниту одновременно: второй процесс либо пишет поверх
+    первого, либо получает обрезанный файл уже после rename."""
+    pid = os.getpid()
+    seq = next(_TMP_SEQ)
+    return f"{path}.agpatch.{pid}.{seq}.tmp"
+
+
 def write_atomic(path, buf):
-    tmp = path + ".agpatch.tmp"
-    with open(tmp, "wb") as f:
-        f.write(buf)
-        f.flush()
-        os.fsync(f.fileno())
-    shutil.copystat(path, tmp)
-    os.replace(tmp, path)
+    tmp = _temp_beside(path)
+    try:
+        with open(tmp, "wb") as f:
+            f.write(buf)
+            f.flush()
+            os.fsync(f.fileno())
+        shutil.copystat(path, tmp)
+        os.replace(tmp, path)
+    except BaseException:
+        # не оставляем мусор в каталоге с бинарником
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def resign_macos(path):
@@ -601,12 +654,19 @@ def write_sidecar(path, record):
 
 
 def write_atomic_text(path, text):
-    tmp = path + ".tmp"
-    with open(tmp, "w") as f:
-        f.write(text)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, path)
+    tmp = _temp_beside(path)
+    try:
+        with open(tmp, "w") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def read_sidecar(path):
@@ -679,6 +739,7 @@ def undo_patch(path, data, arch, found, say):
         if not done:
             print("sidecar есть, но откатывать нечего", file=sys.stderr)
             return 1
+        verify_restore(record, buf, done, found, say)
     else:
         for f in found:
             if len(f.patched) != 1:
@@ -697,11 +758,61 @@ def undo_patch(path, data, arch, found, say):
             return 0
 
     write_atomic(path, buf)
-    if os.path.isfile(sidecar_path(path)):
-        os.unlink(sidecar_path(path))
+    keep_sidecar_for_rest(path, record, done)
     say(f"готово, sha256={sha256(path)[:16]}…")
     announce_signature(path, say)
     return 0
+
+
+def verify_restore(record, buf, done, found, say):
+    """Сверка откатa с sha256_before из sidecar.
+
+    Если sidecar снял все площадки, результат обязан побайтово совпасть с
+    бинарником ДО патча. Не совпал — значит файл между патчем и откатом менял
+    кто-то ещё (или площадок в sidecar не хватало). Это не повод отменять
+    откат, но пользователь должен знать: сток не восстановлен.
+    """
+    expect = record.get("sha256_before")
+    if not expect:
+        return
+    if len(done) != len(record["sites"]):
+        return                    # частичный откат — сравнивать не с чем
+    actual = hashlib.sha256(bytes(buf)).hexdigest()
+    if actual == expect:
+        say("сверка: файл совпал с исходным до патча")
+    else:
+        print(f"  внимание: после откатa файл {actual[:16]}… не совпал с "
+              f"исходным {expect[:16]}… — бинарник менялся после патча",
+              file=sys.stderr)
+
+
+def keep_sidecar_for_rest(path, record, done):
+    """После откатa sidecar либо удаляется, либо сужается до неснятых площадок.
+
+    Если снялись все площадки, файл вернулся в сток — описания больше не нужны,
+    и sidecar удаляется (он и так перезапишется при следующем патче).
+
+    Если часть площадок снять не удалось (байты не совпали), терять их описание
+    нельзя: в следующий раз вычисление может не сработать, а в sidecar лежат
+    исходные байты. Оставляем только их.
+    """
+    sc = sidecar_path(path)
+    if not os.path.isfile(sc):
+        return
+    if not record:
+        # откат шёл вычислением — старый sidecar всё равно устарел
+        os.unlink(sc)
+        return
+    left = [e for e in record.get("sites", []) if e["id"] not in done]
+    if not left:
+        os.unlink(sc)
+        return
+    record["sites"] = left
+    record.pop("sha256_after", None)      # файл больше не совпадает с ним
+    record["partial"] = True
+    write_sidecar(path, record)
+    print(f"в sidecar остались неснятые площадки: {[e['id'] for e in left]}",
+          file=sys.stderr)
 
 
 def sidecar_matches(record, data, say):
@@ -709,11 +820,21 @@ def sidecar_matches(record, data, say):
 
     Sidecar описывает конкретный бинарник по смещениям. Если agy обновился,
     смещения съедут и старый sidecar укажет в чужие байты. Поэтому сверяем
-    sha256: не совпало — sidecar устарел, откат пойдёт вычислением.
+    sha256: не совпало — sidecar устарел.
+
+    Sidecar без хеша (версии 1-2) не принимается: как раз он и опасен, потому
+    что нечем проверить, к тому ли файлу он относится. Такой sidecar лучше
+    проигнорировать, чем записать байты по чужим смещениям.
     """
+    if record.get("partial"):
+        # после частичного откатa файл уже не совпадает с sha256_after, но
+        # каждая оставшаяся запись проверяется по своим байтам в undo_patch
+        return True
     expect = record.get("sha256_after")
     if not expect:
-        return True                     # старый sidecar без хеша: доверяем байтам
+        say("sidecar без контрольной суммы (старый формат) — не доверяю, "
+            "откат вычислением")
+        return False
     actual = hashlib.sha256(data).hexdigest()
     if actual == expect:
         return True
