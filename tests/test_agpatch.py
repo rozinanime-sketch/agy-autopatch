@@ -897,23 +897,29 @@ class TestIdeAllMode(Tmp):
     def test_all_patches_cli_and_skips_absent_ide(self):
         """IDE нет — это не ошибка для --all, код должен быть 0.
 
-        Тест обязан быть герметичным: на CI никакого agy не установлено, а
-        обращение к настоящей машине означало бы «проходит только у автора».
-        Поэтому подделываем HOME с синтетическим agy в ~/.local/bin и прячем
-        системный PATH — autodetect ищет именно там.
+        Тест герметичен: agy кладётся туда, куда смотрит autodetect на
+        текущей платформе. На Windows это %LOCALAPPDATA%\\Programs\\antigravity-cli,
+        а не ~/.local/bin — иначе проверка падала бы не по делу.
         """
         home = os.path.join(self.dir, "home")
-        bindir = os.path.join(home, ".local", "bin")
-        os.makedirs(bindir)
-        # на Windows autodetect ищет agy.exe — имя в тесте должно совпадать,
-        # иначе проверка «IDE нет, CLI патчится» падает не по делу
-        agy = os.path.join(bindir, "agy.exe" if os.name == "nt" else "agy")
+        if os.name == "nt":
+            local = os.path.join(self.dir, "localappdata")
+            bindir = os.path.join(local, "Programs", "antigravity-cli")
+            os.makedirs(bindir)
+            name = "agy.exe"
+        else:
+            bindir = os.path.join(home, ".local", "bin")
+            os.makedirs(bindir)
+            name = "agy"
+            local = ""
+        agy = os.path.join(bindir, name)
         with open(agy, "wb") as f:
             f.write(synth.build_x64("elf"))
         os.chmod(agy, 0o755)
-        # expanduser("~") на Windows читает USERPROFILE, а не HOME — иначе
-        # поддельный домашний каталог остался бы незамеченным
+        # expanduser("~") на Windows читает USERPROFILE, а не HOME
         env = dict(os.environ, HOME=home, USERPROFILE=home, PATH=os.defpath)
+        if local:
+            env["LOCALAPPDATA"] = local
         env.pop("XDG_CONFIG_HOME", None)
         r = subprocess.run(
             [sys.executable, os.path.join(ROOT, "agpatch.py"), "--all"],
