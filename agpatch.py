@@ -508,12 +508,15 @@ class GoSymbols:
 
         Читаем одним срезом и распаковываем разом: по одной записи то же
         самое заняло бы втрое дольше."""
+        # запись functab — 8 байт: entryoff (u32) + funcoff (u32), то есть
+        # ровно 2 uint32. Значит таблица целиком — nfunc * 2 uint32, а нужные
+        # нам entryoff лежат по чётным индексам.
         try:
-            raw = struct.unpack_from(f"<{nfunc * 8}I", self.d, functab)
+            raw = struct.unpack_from(f"<{nfunc * 2}I", self.d, functab)
         except struct.error:
             return False
         prev = -1
-        for k in range(0, nfunc * 8, 2):       # только поля entryoff
+        for k in range(0, nfunc * 2, 2):       # только поля entryoff
             cur = raw[k]
             if cur < prev:
                 return False

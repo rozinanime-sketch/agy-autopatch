@@ -56,16 +56,27 @@ git clone <этот-репозиторий> && cd agpatch
 ./install.sh
 ```
 
+Или одной строкой, без клонирования:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/rozinanime-sketch/agy-autopatch/main/install.sh | sh
+```
+
 Скрипт поставит патчер в `~/.local/bin/agpatch`, проверит, что он находит площадки
 в вашем билде, и настроит автопатч:
 
-- **Linux** — три юнита `systemd --user`: `agpatch.path` (следит за файлом),
-  `agpatch.timer` (страховка раз в 10 минут), `agpatch.service` (сам патч);
-- **macOS** — launchd-агент с `WatchPaths` и `StartInterval`;
+- **Linux** — два юнита `systemd --user`: `agpatch.service` (запускается один раз
+  при входе в систему) и `agpatch.path` (срабатывает в момент, когда agy
+  обновился). Периодического таймера нет: он опрашивал файл каждые 10 минут,
+  хотя изменение файла и так видно сразу;
+- **macOS** — launchd-агент: `RunAtLoad` (при входе) и `WatchPaths` (при
+  обновлении). `StartInterval` тоже не нужен;
 - **Windows** — автозапуск не настраивается, запускайте `agpatch` вручную
   (или добавьте в Планировщик заданий).
 
-Удалить: `./install.sh --uninstall`.
+Если нужен только патчер без автозапуска: `./install.sh --no-autostart`.
+
+Удалить: `./install.sh --uninstall` (старый `agpatch.timer` тоже уберётся).
 
 ## Ручное использование
 

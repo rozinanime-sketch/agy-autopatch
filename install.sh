@@ -1,12 +1,16 @@
 #!/bin/sh
 # install.sh — установка agpatch и автопатча для Antigravity CLI (agy).
 #
-# Linux:   systemd --user (path-юнит ловит обновление, timer — страховка)
-# macOS:   launchd (WatchPaths на бинарник)
+# Linux:   systemd --user — один запуск при входе + path-юнит на обновление
+# macOS:   launchd — RunAtLoad + WatchPaths на бинарник
 #
 # Использование:
-#   ./install.sh              установить
-#   ./install.sh --uninstall  удалить
+#   ./install.sh                  установить
+#   ./install.sh --uninstall      удалить
+#   ./install.sh --no-autostart   только патчер, без автозапуска
+#
+# Установка одной строкой (когда agpatch.py рядом нет, он скачивается):
+#   curl -fsSL <raw-ссылка>/install.sh | sh
 set -eu
 
 PREFIX="${PREFIX:-$HOME/.local}"
@@ -16,11 +20,13 @@ SYSTEMD="$HOME/.config/systemd/user"
 LAUNCHD="$HOME/Library/LaunchAgents"
 LABEL="io.github.agpatch"
 SELF_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+AGPATCH_RAW="${AGPATCH_RAW:-https://raw.githubusercontent.com/rozinanime-sketch/agy-autopatch/main/agpatch.py}"
 
 say() { printf '%s\n' "$*"; }
 die() { printf 'ошибка: %s\n' "$*" >&2; exit 1; }
 
 uninstall_linux() {
+    # agpatch.timer — от старых версий установщика; убираем, если остался.
     for u in agpatch.path agpatch.timer agpatch.service; do
         systemctl --user disable --now "$u" 2>/dev/null || true
     done
@@ -48,11 +54,23 @@ case "${1:-}" in
         ;;
 esac
 
-[ -f "$SELF_DIR/agpatch.py" ] || die "рядом нет agpatch.py — запускайте из каталога репозитория"
-command -v python3 >/dev/null 2>&1 || die "нужен python3"
+AUTOSTART=1
+[ "${1:-}" = "--no-autostart" ] && AUTOSTART=0
 
+command -v python3 >/dev/null 2>&1 || die "нужен python3"
 mkdir -p "$BIN"
-install -m 755 "$SELF_DIR/agpatch.py" "$PATCHER"
+
+# Источник патчера: файл рядом со скриптом, иначе скачиваем (режим curl | sh).
+if [ -f "$SELF_DIR/agpatch.py" ]; then
+    SRC="$SELF_DIR/agpatch.py"
+    install -m 755 "$SRC" "$PATCHER"
+else
+    command -v curl >/dev/null 2>&1 || die "рядом нет agpatch.py и нет curl"
+    TMP="$PATCHER.$$.tmp"
+    curl -fsSL "$AGPATCH_RAW" -o "$TMP" || { rm -f "$TMP"; die "не удалось скачать $AGPATCH_RAW"; }
+    chmod 755 "$TMP"
+    mv -f "$TMP" "$PATCHER"
+fi
 say "установлен патчер: $PATCHER"
 
 # Проверяем, что патчер видит бинарник и находит обе площадки.
@@ -60,14 +78,26 @@ if ! "$PATCHER" --check; then
     say ""
     say "Патчер не нашёл площадки в вашем билде. Это значит, что Google"
     say "изменил код и нужна новая сигнатура (см. README, раздел «Новая версия»)."
-    say "Автопатч НЕ установлен, чтобы не трогать бинарник наугад."
-    exit 1
+    if [ "$AUTOSTART" -eq 1 ]; then
+        say "Автопатч НЕ установлен, чтобы не трогать бинарник наугад."
+        exit 1
+    fi
+fi
+
+if [ "$AUTOSTART" -eq 0 ]; then
+    say ""
+    say "Автозапуск не настраивался (--no-autostart)."
+    say "Проверка: $PATCHER --check"
+    exit 0
 fi
 
 case "$(uname -s)" in
     Linux)
         command -v systemctl >/dev/null 2>&1 || die "нет systemctl — настройте автозапуск вручную: $PATCHER --quiet"
         mkdir -p "$SYSTEMD"
+        # Один запуск при входе в систему (WantedBy=default.target) плюс
+        # path-юнит, который ловит момент, когда agy обновился. Таймер не нужен:
+        # он опрашивал файл каждые 10 минут, хотя изменение и так видно сразу.
         cat > "$SYSTEMD/agpatch.service" <<EOF
 [Unit]
 Description=Патч проверок региона в Antigravity CLI (agy)
@@ -78,6 +108,9 @@ Type=oneshot
 ExecStart=$PATCHER --quiet
 Nice=10
 IOSchedulingClass=idle
+
+[Install]
+WantedBy=default.target
 EOF
         cat > "$SYSTEMD/agpatch.path" <<EOF
 [Unit]
@@ -91,27 +124,17 @@ Unit=agpatch.service
 [Install]
 WantedBy=default.target
 EOF
-        cat > "$SYSTEMD/agpatch.timer" <<EOF
-[Unit]
-Description=Периодическая проверка патча agy (страховка для path-юнита)
-
-[Timer]
-OnBootSec=2min
-OnUnitActiveSec=10min
-AccuracySec=1min
-Unit=agpatch.service
-
-[Install]
-WantedBy=timers.target
-EOF
+        # Чистим таймер от прежних установок, иначе он останется активным.
+        systemctl --user disable --now agpatch.timer 2>/dev/null || true
+        rm -f "$SYSTEMD/agpatch.timer"
         systemctl --user daemon-reload
-        systemctl --user enable --now agpatch.path agpatch.timer
-        say "systemd: agpatch.path + agpatch.timer включены"
+        systemctl --user enable --now agpatch.service agpatch.path
+        say "systemd: agpatch.service (при входе) + agpatch.path (при обновлении)"
         say "проверить: systemctl --user status agpatch.service"
         ;;
     Darwin)
-        # launchd не умеет следить за изменением файла так же дёшево, как
-        # systemd, поэтому WatchPaths + периодический StartInterval.
+        # WatchPaths срабатывает на изменение бинарника, RunAtLoad — при входе.
+        # StartInterval не нужен по той же причине, что и таймер в systemd.
         mkdir -p "$LAUNCHD"
         cat > "$LAUNCHD/$LABEL.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -123,7 +146,6 @@ EOF
     <array><string>$PATCHER</string><string>--quiet</string></array>
     <key>WatchPaths</key>
     <array><string>$HOME/.local/bin/agy</string></array>
-    <key>StartInterval</key><integer>600</integer>
     <key>RunAtLoad</key><true/>
     <key>StandardErrorPath</key><string>$HOME/Library/Logs/agpatch.log</string>
 </dict>
