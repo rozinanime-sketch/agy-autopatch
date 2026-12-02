@@ -1,39 +1,41 @@
-# agpatch — Antigravity CLI без проверки региона
+# agpatch — Antigravity CLI without the region check
 
-Патчер для [Antigravity CLI](https://antigravity.google/cli) (`agy`), который снимает
-**клиентские** проверки доступности региона и сам переживает обновления.
+**English** · [Русский](README.ru.md)
 
-Работает с бинарником на **Linux, macOS и Windows**, на **x86-64 и ARM64**.
-Патчит байты напрямую — не нужен ни wine, ни запущенный agy, ни .NET.
+A patcher for [Antigravity CLI](https://antigravity.google/cli) (`agy`) that removes
+the **client-side** region checks and survives the program updating itself.
+
+Works on **Linux, macOS and Windows**, on **x86-64 and ARM64**.
+It patches bytes directly — no wine, no running agy, no .NET.
 
 ```
 $ agpatch --check
-файл:    /home/user/.local/bin/agy
-формат:  elf, x64, 285426664 байт
+file:    /home/user/.local/bin/agy
+format:  elf, x64, 285426664 bytes
 sha256:  13fb63aa43f4e046…
-  x64_s1    hasValidAuth (PersonalAuthValidator.Validate) пропатчена @0x9D25994
-  x64_s2    eligibility (handleAuthResult.func1)         пропатчена @0xA505012
-уже пропатчено: x64_s1 @0x9D25994, x64_s2 @0xA505012
+  x64_s1    hasValidAuth (PersonalAuthValidator.Validate) patched @0x9D25994
+  x64_s2    eligibility (handleAuthResult.func1)          patched @0xA505012
+already patched: x64_s1 @0x9D25994, x64_s2 @0xA505012
 ```
 
-Площадки ищутся по именам Go-функций, а не по жёстким смещениям байтов —
-поэтому переживают обновления. Подробнее в разделе «Новая версия agy».
+The patch sites are located by **Go function name**, not by hard-coded byte
+offsets, which is why they survive updates. See "A new agy release" below.
 
 ---
 
-## Сначала главное: чего этот патч НЕ делает
+## First, the important part: what this patch does NOT do
 
-**Он не заменяет VPN для Gemini-моделей.**
+**It does not replace a VPN for Gemini models.**
 
-Проверок две, и они живут в разных местах:
+There are two checks, and they live in different places:
 
-| Проверка | Где | Снимается патчем |
+| Check | Where | Removed by the patch |
 |---|---|---|
-| Экран «not available in your location» | в клиенте | **да** |
-| `400 User location is not supported for the API use.` | на сервере Google | **нет** |
+| The "not available in your location" screen | in the client | **yes** |
+| `400 User location is not supported for the API use.` | on Google's server | **no** |
 
-Строки `User location is not supported` в бинарнике нет вообще — её формирует
-сервер, решение принимается по IP. Проверено на реальном IP в России (без прокси):
+The string `User location is not supported` is not in the binary at all — the
+server produces it and decides by IP. Verified on a real Russian IP without a proxy:
 
 ```
 claude-sonnet-4-6     -> WORKS
@@ -41,142 +43,146 @@ gpt-oss-120b-medium   -> WORKS
 gemini-3.8-flash-low  -> FAILED_PRECONDITION (code 400)
 ```
 
-То есть после патча **не-Gemini модели работают без VPN, Gemini — нет**.
+So after patching, **non-Gemini models work without a VPN; Gemini does not**.
 
-> **Важно про аккаунт.** Набор доступных моделей приходит с сервера
-> (`fetchAvailableModels`) и от патча не зависит. В конце ноября 2026 аккаунт
-> получал Gemini, Claude и gpt-oss; с 2 декабря тот же аккаунт видит в `agy models`
-> только четыре Gemini — Claude и gpt-oss убрали на стороне Google. Проверено и на
-> 1.5.18, и на 1.5.22, так что дело не в версии CLI. Если модели нет в каталоге,
-> ключ `--model` вернёт `model X is not recognized`, и никакой патч этого не
-> изменит. Появится ли она снова — зависит от Google и от вашего IP, а не от
-> бинарника.
+> **A note on accounts.** The set of available models comes from the server
+> (`fetchAvailableModels`) and does not depend on the patch. In late November 2026
+> the account received Gemini, Claude and gpt-oss; since 2 December the same
+> account sees only four Gemini models in `agy models` — Claude and gpt-oss were
+> removed on Google's side. Verified on both 1.5.18 and 1.5.22, so it is not the
+> CLI version. If a model is absent from the catalogue, `--model` returns
+> `model X is not recognized`, and no patch will change that. Whether it comes
+> back depends on Google and on your IP, not on the binary.
 
-Если нужен именно Gemini, нужен прокси или VPN; патч этому не мешает и не помогает.
+If you need Gemini specifically, you need a proxy or a VPN; the patch neither
+helps nor hinders that.
 
-Если в описании другого патчера вы видите «запускайте через VPN, ошибка со скрина
-больше не появится» — это ровно та же картина: экран уходит, серверный отказ остаётся.
+If another patcher's description says "just run it through a VPN and the error in
+the screenshot goes away" — that is exactly the same picture: the screen goes
+away, the server-side refusal stays.
 
 ---
 
-## Требования
+## Requirements
 
-**Python 3.6 или новее** — больше ничего. Ни pip, ни виртуального окружения,
-ни зависимостей: только стандартная библиотека (`argparse, hashlib, json, os,
-re, shutil, struct, subprocess, sys`).
+**Python 3.6 or newer** — nothing else. No pip, no virtualenv, no dependencies:
+standard library only (`argparse, hashlib, io, itertools, json, os, re, shutil,
+struct, subprocess, sys`).
 
-Проверено запуском на настоящих 3.6, 3.7, 3.8, 3.11, 3.13 и 3.14 — в том
-числе сам патч, а не только `--check`. Три теста в наборе следят за границей:
-`bytes.hex(sep)` появился в 3.8, `subprocess.run(capture_output=)` в 3.7,
-и оба однажды уже ломали патч на старых версиях.
+Verified by running on real 3.6, 3.7, 3.8, 3.11, 3.13 and 3.14 — including the
+patch itself, not just `--check`. Three tests guard the boundary:
+`bytes.hex(sep)` arrived in 3.8 and `subprocess.run(capture_output=)` in 3.7, and
+both have already broken the patcher on older versions once.
 
-## Установка
+## Installation
 
 ```sh
-git clone <этот-репозиторий> && cd agpatch
+git clone <this-repo> && cd agpatch
 ./install.sh
 ```
 
-Или одной строкой, без клонирования:
+Or in one line, without cloning:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/rozinanime-sketch/agy-autopatch/master/install.sh | sh
 ```
 
-Скрипт поставит патчер в `~/.local/bin/agpatch`, проверит, что он находит площадки
-в вашем билде, и настроит автопатч:
+The script installs the patcher to `~/.local/bin/agpatch`, checks that it finds
+the patch sites in your build, and sets up automatic re-patching:
 
-- **Linux** — два юнита `systemd --user`: `agpatch.service` (запускается один раз
-  при входе в систему) и `agpatch.path` (срабатывает в момент, когда agy
-  обновился). Периодического таймера нет: он опрашивал файл каждые 10 минут,
-  хотя изменение файла и так видно сразу;
-- **macOS** — launchd-агент: `RunAtLoad` (при входе) и `WatchPaths` (при
-  обновлении). `StartInterval` тоже не нужен;
-- **Windows** — две задачи Планировщика: `agpatch` при входе в систему и
-  `agpatch-hourly` раз в час как страховка (аналога systemd path-юнита там нет).
+- **Linux** — two `systemd --user` units: `agpatch.service` (runs once at login)
+  and `agpatch.path` (fires the moment agy is updated). There is no periodic
+  timer: it polled the file every ten minutes even though a file change is
+  visible immediately;
+- **macOS** — a launchd agent: `RunAtLoad` (at login) and `WatchPaths` (on
+  update). `StartInterval` is not needed either;
+- **Windows** — two Task Scheduler entries: `agpatch` at login and
+  `agpatch-hourly` once an hour as a fallback (there is no systemd path-unit
+  equivalent there).
 
-Если нужен только патчер без автозапуска: `./install.sh --no-autostart`.
+Patcher only, without autostart: `./install.sh --no-autostart`.
 
-Удалить: `./install.sh --uninstall` (старый `agpatch.timer` тоже уберётся).
+Remove everything: `./install.sh --uninstall` (an old `agpatch.timer` is cleaned
+up too).
 
-## Ручное использование
+## Manual use
 
 ```sh
-agpatch                 # пропатчить (путь ищется автоматически)
-agpatch --check         # только показать состояние
-agpatch --restore       # снять патч
-agpatch /путь/к/agy     # указать бинарник явно
-agpatch --quiet         # молчать, если уже пропатчено (для автопатча)
-agpatch --status        # одна строка: пропатчен ли и включён ли автопатч
-agpatch --no-notify     # не показывать уведомление при неудаче
+agpatch                 # patch (the path is detected automatically)
+agpatch --check         # report the state only
+agpatch --restore       # remove the patch
+agpatch /path/to/agy    # point at a specific binary
+agpatch --quiet         # stay silent when already patched (for autostart)
+agpatch --status        # one line: patched or not, autostart on or off
+agpatch --no-notify     # no desktop notification on failure
 ```
 
-Коды возврата: `0` — пропатчено или уже было; `1` — площадки не найдены
-(версия изменилась) или откат невозможен. В случае `1` файл **не изменяется**,
-а на рабочем столе показывается уведомление (Linux `notify-send`, macOS
-`osascript`). Это важно именно для автопатча: без него о поломке после
-обновления agy узнаёшь только по странным ответам агента.
+Exit codes: `0` — patched, or already was; `1` — sites not found (the version
+changed) or a rollback is impossible. On `1` the file is **not modified**, and a
+desktop notification is shown (Linux `notify-send`, macOS `osascript`). That
+matters for autostart: without it you would only learn about a breakage after an
+agy update from strange agent answers.
 
-`--status` выглядит так:
+`--status` looks like this:
 
 ```
 $ agpatch --status
-патч на месте: /home/user/.local/bin/agy (x64, 272 МБ) · автопатч включён (systemd)
+patched: /home/user/.local/bin/agy (x64, 272 MB) · autostart enabled (systemd)
 ```
 
-## Где лежит бинарник
+## Where the binary lives
 
-Патчер ищет его сам: `agy` в `PATH`, затем `~/.local/bin`, `~/bin`,
+The patcher finds it itself: `agy` in `PATH`, then `~/.local/bin`, `~/bin`,
 `/usr/local/bin`, `/opt/homebrew/bin`, `/usr/bin`, `~/.gemini/bin`.
-Для Windows — `%LOCALAPPDATA%\Programs\antigravity-cli` и соседние пути.
+On Windows — `%LOCALAPPDATA%\Programs\antigravity-cli` and neighbouring paths.
 
-Важно: начиная с версий 1.x language server **вкомпилирован в сам `agy`** —
-отдельного файла `language_server` на Linux нет, поэтому патчится один файл.
+Important: since 1.x the language server is **compiled into `agy` itself** —
+there is no separate `language_server` file on Linux, so a single file is patched.
 
 ---
 
-## Какие проверки снимаются
+## Which checks are removed
 
 ### 1. `hasValidAuth` — `PersonalAuthValidator.Validate`
 
-Это то, что патчит оригинальный `agpatch.exe` под Windows.
+This is what the original `agpatch.exe` patches on Windows.
 
 x86-64:
 
 ```
 48 85 db           test rbx,rbx
-75 xx              jne  <отказ>
-80 78 08 00        cmp  byte [rax+8],0     <- патч
-74 xx              je   <отказ>
+75 xx              jne  <refusal>
+80 78 08 00        cmp  byte [rax+8],0     <- patch
+74 xx              je   <refusal>
 48 8b 54 24 70     mov  rdx,[rsp+0x70]
 ```
 
-становится
+becomes
 
 ```
 c6 40 08 01        mov  byte [rax+8],1
 90 90              nop ; nop
 ```
 
-ARM64 — та же семантика, другими инструкциями:
+ARM64 — same semantics, different instructions:
 
 ```
 03 20 40 39        ldrb w3,[x0,#8]
-a3 01 00 36        tbz  w3,#0,<отказ>      <- патч
+a3 01 00 36        tbz  w3,#0,<refusal>    <- patch
 e3 13 48 a9        ldp  x3,x4,[sp,#0x80]
 ```
 
-становится
+becomes
 
 ```
 23 00 80 52        mov  w3,#1
 03 20 00 39        strb w3,[x0,#8]
 ```
 
-### 2. `handleAuthResult.func1` — появилась в 1.5.18
+### 2. `handleAuthResult.func1` — new in 1.5.18
 
-Новый гейт. Решение принимается по тому же флагу, но **до** вызова первой
-проверки, поэтому патча №1 для него недостаточно: сессия падала с
+A second gate. It decides on the same flag but **before** the first check is
+reached, so patching site 1 alone is not enough: the session died with
 `Eligibility check failed: ... not currently available in your location`.
 
 x86-64:
@@ -185,160 +191,159 @@ x86-64:
 48 85 c0                    test rax,rax
 0f 85 xx xx xx xx           jne  <...>
 48 85 c9                    test rcx,rcx
-0f 84 xx xx xx xx           je   <хороший путь>
-80 79 08 00                 cmp  byte [rcx+8],0     <- патч
+0f 84 xx xx xx xx           je   <good path>
+80 79 08 00                 cmp  byte [rcx+8],0     <- patch
 0f 85 xx xx xx xx           jne  <Account ineligible>
 48 89 c8                    mov  rax,rcx
 ```
 
-становится
+becomes
 
 ```
 c6 41 08 01                 mov  byte [rcx+8],1
-e9 xx xx xx xx              jmp  <хороший путь>      (rel32 из исходной jne)
+e9 xx xx xx xx              jmp  <good path>      (rel32 derived from the original jne)
 90                          nop
 ```
 
 ARM64 — `ldrb w2,[x0,#8] ; tbnz w2,#0,<good>` → `mov w2,#1 ; tbnz ...`.
 
-Смещения `jmp`/`je` **не зашиты**: они вычисляются из уцелевшей ветки,
-поэтому патч переживает пересборку с другими адресами.
+The `jmp`/`je` displacements are **not hard-coded**: they are derived from the
+surviving branch, so the patch survives a rebuild with different addresses.
 
 ---
 
-## Откат
+## Rollback
 
-Патч сохраняет рядом файл `agy.agpatch.json` с исходными байтами площадок —
-это делает откат точным на любой платформе, включая ARM64, где исходный
-дисплейсмент `tbz` не восстановить вычислением.
+The patch keeps a file named `agy.agpatch.json` next to the binary with the
+original site bytes — this makes rollback exact on every platform, including
+ARM64, where the original `tbz` displacement cannot be recovered by computation.
 
-Если sidecar потерян, откат на x86-64 всё равно работает (байты вычисляются
-из уцелевших инструкций), а на ARM64 патчер честно сообщит, что нужен sidecar.
+If the sidecar is lost, rollback on x86-64 still works (the bytes are derived
+from the surviving instructions), while on ARM64 the patcher says plainly that a
+sidecar is required.
 
-## Новая версия agy
+## A new agy release
 
-Патчер не привязан к версии. Жёсткие байтовые сигнатуры ломаются при малейшей
-правке кода: между 1.5.18 и 1.5.22 Google сдвинул стек на восемь байт
-(`mov rdx,[rsp+0x70]` → `[rsp+0x78]`), и старый якорь перестал находиться.
-Поэтому поиск устроен иначе:
+The patcher is not tied to a version. Hard-coded byte signatures break at the
+slightest code change: between 1.5.18 and 1.5.22 Google moved the stack by eight
+bytes (`mov rdx,[rsp+0x70]` → `[rsp+0x78]`), and the old anchor stopped matching.
+So the search works differently:
 
 ```
-1. разобрать таблицу символов Go (pclntab) — она есть в любой сборке
-2. найти по ИМЕНИ функции нужного пакета
-3. искать короткий шаблон только внутри тела этой функции
+1. parse the Go symbol table (pclntab) — it exists in every build
+2. find the required package function by NAME
+3. search a short pattern only inside that function's body
 ```
 
-Имена `authclient.(*PersonalAuthValidator).Validate` и
-`backend.(*ServerBackend).handleAuthResult.func1` — это часть Go-кода, они
-переживают смену версии так же, как переживает её сама логика аутентификации.
-Внутри функции шаблон короткий (`cmp byte [reg+8],0` плюс условный переход),
-а **регистр и смещение читаются из найденных байтов**: патч пишет в то же поле,
-которое проверял оригинал. Так что даже смена `rax` на `rbx` или `[x0,#8]`
-на другое поле не собьёт патч.
+The names `authclient.(*PersonalAuthValidator).Validate` and
+`backend.(*ServerBackend).handleAuthResult.func1` are part of the Go code; they
+survive a version change the same way the authentication logic itself does.
+Inside the function the pattern is short (`cmp byte [reg+8],0` plus a conditional
+branch), and **the register and offset are read from the bytes found**: the patch
+writes to the very field the original checked. So even a change from `rax` to
+`rbx`, or from `[x0,#8]` to another field, will not defeat it.
 
-Проверено: 1.5.18 и 1.5.22, все восемь платформ, цикл «патч → откат» побайтово.
+Verified: 1.5.18 and 1.5.22, all eight platforms, patch → rollback cycle
+byte-for-byte.
 
-Если pclntab не разобрать (неизвестная упаковка), патчер честно скажет об этом
-и откатится на длинные байтовые сигнатуры по всему файлу — менее устойчиво,
-но лучше, чем ничего.
+If pclntab cannot be parsed (unknown packing), the patcher says so plainly and
+falls back to long byte signatures over the whole file — less robust, but better
+than nothing.
 
-### Что именно проверяется у pclntab
+### What exactly is checked about pclntab
 
-Магического числа недостаточно: подделанная таблица с правдоподобными полями
-тоже его содержит. Патчер требует от таблицы следующее.
+The magic number alone is not enough: a forged table with plausible fields
+contains it too. The patcher requires the following.
 
-| проверка | от чего защищает |
+| check | what it protects against |
 |---|---|
-| `ptrSize == 8`, `minLC` = 1 или 4 | таблица другой архитектуры |
-| `nfunc` в разумных пределах, блок `functab` внутри файла | смещения за концом файла |
-| поля `pcHeader` идут по порядку (`funcname` раньше `pcln`) | перепутанные поля с правдоподобным видом |
-| `entryoff` монотонно растут и лежат внутри `.text` | таблица не та или `nfunc` завышен |
-| 17 записей `functab` разрешаются в непустые имена | испорченные `funcoff` |
+| `ptrSize == 8`, `minLC` is 1 or 4 | a table from another architecture |
+| `nfunc` within sane limits, the `functab` block inside the file | offsets past the end of the file |
+| `pcHeader` fields in order (`funcname` before `pcln`) | shuffled fields that still look plausible |
+| `entryoff` monotonically increasing and inside `.text` | the wrong table, or an inflated `nfunc` |
+| 17 `functab` entries resolve to non-empty names | corrupted `funcoff` |
 
-Последняя проверка важнее остальных: у настоящей таблицы любая запись даёт
-непустое имя, а у испорченной `funcoff` уводит в произвольное место файла.
-Проверяется выборка, а не одна запись — единственная может случайно попасть
-в валидное место. Полный проход по 200 тысячам записей стоил бы ещё ~150 мс,
-поэтому точек 17.
+The last check matters more than the rest: in a genuine table every entry yields
+a non-empty name, while in a corrupted one `funcoff` leads to an arbitrary place
+in the file. A sample is checked, not a single entry — one entry may land on valid
+bytes by accident. A full pass over 200 thousand entries would cost another
+~150 ms, hence 17 points.
 
-Всё это вместе стоит около 30 мс из 800 — то есть меньше 4% времени запуска,
-и каждая проверка уже отработала на реальном баге.
+All of it together costs about 30 ms out of 800 — under 4% of startup time — and
+every check has already caught a real bug.
 
-### Тесты
+### Tests
 
 ```sh
 python3 -m unittest discover -s tests -v
 ```
 
-Нужен Python 3.8+ и только стандартная библиотека. Тесты гоняются в CI на
-Linux, macOS и Windows (Python 3.11 и 3.13) — см. `.github/workflows/tests.yml`.
+Python 3.6+ and standard library only. The suite runs in CI on Linux, macOS and
+Windows (Python 3.11 and 3.13) plus containerised 3.6, 3.7 and 3.8 — see
+`.github/workflows/tests.yml`.
 
-Настоящий agy для тестов не нужен: `tests/synth.py` собирает в памяти
-маленькие ELF, PE и Mach-O с площадками внутри (байты сняты с реального
-бинарника 1.5.22 и сверены с дизассемблером). Проверяется разбор всех
-форматов, определение архитектуры, поиск по именам и по байтовым шаблонам,
-цикл «патч → откат» байт в байт, порча sidecar, частичный откат и
-одновременные запуски.
+No real agy is needed: `tests/synth.py` builds small ELF, PE and Mach-O files in
+memory with the patch sites inside (bytes taken from the real 1.5.22 binary and
+cross-checked against the disassembler). The suite covers parsing of every
+format, architecture detection, symbol-based and pattern-based search, the
+byte-for-byte patch → rollback cycle, sidecar corruption, partial rollback and
+concurrent runs.
 
-Правило: находка ревью либо воспроизводится тестом, либо считается теорией.
-Это единственное, что удерживает проект от бесконечных правок «на всякий
-случай».
+The rule: a review finding is either reproduced by a test or treated as theory.
+That is the only thing keeping the project out of endless "just in case" edits.
 
-### Одновременные запуски
+### Concurrent runs
 
-Патч — это «прочитать файл, изменить, записать». Если два процесса сделают это
-одновременно, второй запишет результат, посчитанный по устаревшей копии, и
-sidecar разойдётся с файлом. Поэтому патчер берёт эксклюзивную блокировку
-(`fcntl.flock` на `<бинарник>.agpatch.lock`) **до** чтения файла и держит до
-конца записи; `--check` и `--status` только читают и блокировку не берут.
+A patch is "read the file, modify, write". If two processes do that at once, the
+second writes a result computed from a stale copy and the sidecar diverges from
+the file. The patcher therefore takes an exclusive lock
+(`fcntl.flock` on `<binary>.agpatch.lock`, `msvcrt.locking` on Windows) **before**
+reading and holds it until the write finishes; `--check` and `--status` only read
+and take no lock.
 
-На Windows `fcntl` нет — там защищают только уникальные имена временных файлов.
-Автопатч на Windows всё равно не запускается одновременно: задачи Планировщика
-идут по очереди.
+There is a window between swapping the binary and writing the sidecar. It is
+closed as follows: first a sidecar with `"pending": true` is written, then the
+file is replaced, then `pending` is removed. If the process is killed halfway,
+the next run accepts such a sidecar only after verifying that **every** patch
+recorded in it is actually present in the file; otherwise the original bytes stay
+untouched and rollback proceeds by computation.
 
-Между подменой бинарника и записью sidecar есть окно. Оно закрыто так: сначала
-кладётся sidecar с полем `"pending": true`, затем файл заменяется, затем
-`pending` снимается. Если процесс убьют посередине, следующий запуск такой
-sidecar примет только убедившись, что **все** записанные в нём патчи реально
-лежат в файле; иначе исходные байты останутся нетронутыми, а откат пойдёт
-вычислением.
+### Bounds and container classes
 
-### Границы и классы контейнеров
+`name()` and `body()` do not trust the table: the index must fall within range,
+`funcoff` inside the name block, `start` inside the file, the name no longer than
+4096 bytes. For the last function the body end comes from the size of the
+`.text` section rather than a fixed limit.
 
-`name()` и `body()` не полагаются на корректность таблицы: индекс обязан
-попадать в диапазон, `funcoff` — внутрь блока имён, `start` — внутрь файла,
-имя — не длиннее 4096 байт. У последней функции конец тела берётся из размера
-секции `.text`, а не из фиксированного лимита.
+`_elf_text()` respects the class: in ELF32 `e_shoff` is a four-byte field at
+0x20, in ELF64 an eight-byte field at 0x28. Big-endian ELF is rejected
+explicitly rather than read as little-endian: otherwise the offsets would look
+plausible and the patch would land in the wrong place.
 
-`_elf_text()` учитывает класс: в ELF32 `e_shoff` — четырёхбайтовое поле по
-смещению 0x20, в ELF64 — восьмибайтовое по 0x28. Big-endian ELF отвергается
-явно, а не читается как little-endian: иначе смещения выглядели бы
-правдоподобно и патч встал бы не туда.
-
-На случай, когда Google поменяет **саму структуру** (переименует функции или
-перепишет логику), остаётся страховка: патчер не меняет файл, если площадки не
-найдены однозначно:
+For the case where Google changes the **structure itself** (renames functions or
+rewrites the logic), there is a safety net: the patcher does not touch the file
+unless the sites are found unambiguously:
 
 ```
-площадки не найдены однозначно: ['x64_s2']. Версия изменилась — нужна новая
-сигнатура (см. README). Файл не изменён.
+sites not found unambiguously: ['x64_s2']. The version changed — a new signature
+is required (see README). File not modified.
 ```
 
-и выходит с кодом `1`. Автопатч в этом случае **ничего не портит** — бинарник
-остаётся рабочим, просто без патча. Именно так и произошло при переходе на
-1.5.22: система не сломала agy, а дождалась обновления сигнатуры.
+and exits with code `1`. Autostart in that case **breaks nothing** — the binary
+stays working, merely unpatched. That is exactly what happened on the move to
+1.5.22: the system did not damage agy, it waited for the signature update.
 
-Полезно при разборе: `llvm-objdump -d --arch-name=aarch64` для ARM64,
-`objdump -D -b binary -m i386:x86-64 -M intel` для x86-64.
+Useful when analysing: `llvm-objdump -d --arch-name=aarch64` for ARM64,
+`objdump -D -b binary -m i386:x86-64 -M intel` for x86-64.
 
 ---
 
-## Проверенные сборки
+## Verified builds
 
-Сигнатуры сверены на официальных сборках **1.5.18** и **1.5.22** (манифесты
-`antigravity-cli-auto-updater`), по одной площадке каждого вида в каждой:
+Signatures cross-checked on the official **1.5.18** and **1.5.22** builds
+(`antigravity-cli-auto-updater` manifests), one site of each kind per build:
 
-| сборка | площадка 1 | площадка 2 |
+| build | site 1 | site 2 |
 |---|---|---|
 | `linux_amd64` | ✓ | ✓ |
 | `linux_amd64_musl` | ✓ | ✓ |
@@ -349,24 +354,31 @@ sidecar примет только убедившись, что **все** зап
 | `windows_amd64` | ✓ | ✓ |
 | `windows_arm64` | ✓ | ✓ |
 
-Цикл «патч → откат» проверен с побайтовым совпадением sha256 на всех
-восьми сборках обеих версий.
+The patch → rollback cycle was verified with a byte-for-byte sha256 match on all
+eight builds of both versions.
 
-## Отношение к другим проектам
+The macOS branch is a known gap: the `codesign --force --sign -` re-signing and
+the launchd units are written but have not been exercised on real Apple hardware
+— only the Mach-O parsing is covered by tests. Reports from a real Mac are
+welcome.
 
-Гейты не открытие: то же самое независимо нашли
+## Relation to other projects
+
+The gates are not a discovery: the same thing was found independently by
 [QNIX-Dev/eligibility-antigravity-patcher](https://github.com/QNIX-Dev/eligibility-antigravity-patcher)
-(MIT) и [AvenCores/open-antigravity-patcher](https://github.com/AvenCores/open-antigravity-patcher)
-(GPL-3.0, форк [Milordick](https://github.com/Milordick/open-antigravity-patcher)).
-Код здесь написан с дизассемблера и с их исходниками не пересекается.
+(MIT) and [AvenCores/open-antigravity-patcher](https://github.com/AvenCores/open-antigravity-patcher)
+(GPL-3.0, forked by [Milordick](https://github.com/Milordick/open-antigravity-patcher)).
+The code here was written from the disassembly and does not overlap with their
+sources.
 
-Чем отличается: у обоих проектов патч **разовый** — после обновления agy его надо
-запускать заново вручную. Здесь настроен автопатч (systemd path-юнит на Linux,
-launchd `WatchPaths` на macOS), который перепатчивает бинарник сам.
+What makes it different: both of those projects patch **once** — after an agy
+update you have to run the patcher manually again. Here autostart is configured
+(a systemd path unit on Linux, launchd `WatchPaths` on macOS) so the binary
+re-patches itself.
 
-Если вам нужен TUI, профили аккаунтов и мониторинг квоты — берите QNIX. Если нужен
-патч, который не надо вспоминать после каждого обновления, — этот репозиторий.
+If you want a TUI, account profiles and quota monitoring, take QNIX. If you want a
+patch you do not have to remember after every update, this repository.
 
-## Лицензия
+## License
 
-MIT. См. [LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE).
