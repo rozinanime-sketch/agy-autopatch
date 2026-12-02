@@ -2,5 +2,6 @@ agy
 agy.exe
 *.agpatch.json
 *.agpatch.tmp
+*.agpatch.*.tmp
 *.stock.orig
 __pycache__/
