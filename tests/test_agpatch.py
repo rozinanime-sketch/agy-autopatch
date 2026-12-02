@@ -538,8 +538,11 @@ class TestOldPython(unittest.TestCase):
     """
 
     def test_hexsp_matches_bytes_hex(self):
+        # data.hex(" ") сам требует 3.8, поэтому эталон собираем вручную:
+        # тест обязан исполняться на той версии, которую защищает
         data = bytes(range(16))
-        self.assertEqual(ap.hexsp(data), data.hex(" "))
+        want = " ".join("%02x" % b for b in data)
+        self.assertEqual(ap.hexsp(data), want)
 
     def test_no_capture_output_in_source(self):
         src = open(ap.__file__, encoding="utf-8").read()
@@ -556,6 +559,34 @@ class TestOldPython(unittest.TestCase):
                     and isinstance(node.func, __import__("ast").Attribute)
                     and node.func.attr == "hex" and node.args):
                 self.fail(f"bytes.hex(sep) требует Python 3.8+, строка {node.lineno}")
+
+
+class TestSubprocessWrappers(unittest.TestCase):
+    """Ловит несовпадение ключевых слов в _spawn и ветках автозапуска.
+
+    Реальный баг: замена text=True -> universal_newlines=True задела и вызовы
+    _spawn(text=True), из-за чего --status падал с TypeError на живой машине,
+    хотя тесты были зелёными. Тесты не заходили в эти ветки.
+    """
+
+    def test_spawn_accepts_text(self):
+        r = ap._spawn([sys.executable, "-c", "print(1)"], text=True, timeout=30)
+        self.assertEqual(r.stdout.strip(), "1")
+
+    def test_autostart_state_does_not_raise(self):
+        # на любой ОС должно вернуть строку, а не упасть с TypeError
+        self.assertIn(ap.autostart_state(),
+                      ("включён (systemd)", "выключен", "включён (launchd)",
+                       "включён (schtasks)", "неизвестно"))
+
+    def test_status_line_does_not_raise(self):
+        data = synth.build_x64("elf")
+        path = os.path.join(tempfile.mkdtemp(), "agy")
+        open(path, "wb").write(data)
+        arch, _fmt = ap.detect_arch(data)
+        found = ap.scan(data, arch, ap.GoSymbols(data))
+        self.assertIsInstance(ap.status_line(path, data, arch, found,
+                                             ap.GoSymbols(data)), str)
 
 
 class TestConcurrency(Tmp):
@@ -587,11 +618,14 @@ class TestConcurrency(Tmp):
 class TestCli(Tmp):
 
     def _run(self, *args):
-        # encoding задан явно: на Windows text=True берёт cp1252 и падает на
+        # encoding задан явно: на Windows universal_newlines=True берёт cp1252 и падает на
         # кириллице в выводе, хотя сама программа работает
+        # stdout/stderr явно, а не capture_output: он появился в 3.7,
+        # а тесты гоняются и на 3.6 (см. TestOldPython)
         return subprocess.run(
             [sys.executable, os.path.join(ROOT, "agpatch.py"), *args],
-            capture_output=True, text=True, encoding="utf-8", errors="replace")
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            universal_newlines=True, encoding="utf-8", errors="replace")
 
     def test_check_on_stock_exits_zero(self):
         path = self.write("agy", synth.build_x64("elf"))
@@ -624,7 +658,8 @@ class TestCli(Tmp):
         env = dict(os.environ, PYTHONIOENCODING="cp1252")
         r = subprocess.run(
             [sys.executable, os.path.join(ROOT, "agpatch.py"), path, "--check"],
-            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            universal_newlines=True, encoding="utf-8", errors="replace",
             env=env)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertNotIn("UnicodeEncodeError", r.stderr)

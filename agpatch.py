@@ -35,6 +35,7 @@ windows_arm64 — по одной площадке каждого вида, ци
 """
 import argparse
 import hashlib
+import io
 import itertools
 import json
 import os
@@ -737,7 +738,7 @@ def _spawn(cmd, text=False, timeout=None):
     """
     kw = {"stdout": subprocess.PIPE, "stderr": subprocess.PIPE}
     if text:
-        kw.update(text=True, encoding="utf-8", errors="replace")
+        kw.update(universal_newlines=True, encoding="utf-8", errors="replace")
     if timeout is not None:
         kw["timeout"] = timeout
     return subprocess.run(cmd, **kw)
@@ -1308,10 +1309,24 @@ def _force_utf8_console():
     ещё до того, как что-то сделала. Переводим оба потока в utf-8, а там,
     где консоль не умеет utf-8, — заменяем непечатаемое, но не падаем.
     """
-    for stream in (sys.stdout, sys.stderr):
+    for name in ("stdout", "stderr"):
+        stream = getattr(sys, name)
+        # Обычный путь: reconfigure есть с Python 3.7.
         try:
             stream.reconfigure(encoding="utf-8", errors="replace")
+            continue
         except (AttributeError, ValueError, OSError):
+            pass
+        # Python 3.6: reconfigure ещё нет, но поток можно пересобрать поверх
+        # того же буфера. Без этого на 3.6 кириллица обрушивала вывод.
+        try:
+            buf = stream.buffer
+        except AttributeError:
+            continue
+        try:
+            setattr(sys, name, io.TextIOWrapper(
+                buf, encoding="utf-8", errors="replace", line_buffering=True))
+        except (ValueError, OSError):
             pass
 
 
