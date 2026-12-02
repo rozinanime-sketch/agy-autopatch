@@ -19,3 +19,35 @@ jobs:
           python-version: ${{ matrix.python }}
       - name: run tests
         run: python -m unittest discover -s tests -v
+
+  # Патчер обещает Python 3.6+, но setup-python таких версий больше не даёт.
+  # Дважды уже случалось, что тесты зелёные, а сам патч на 3.6 падает:
+  # bytes.hex(sep) появился в 3.8, capture_output в 3.7. Поэтому старые
+  # версии гоняем в контейнерах, а не на раннере.
+  old-python:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.6", "3.7", "3.8"]
+    container: python:${{ matrix.python }}-slim
+    steps:
+      - uses: actions/checkout@v4
+      - name: run tests
+        run: python -m unittest discover -s tests -v
+      - name: patch a synthetic binary, not just --check
+        run: |
+          python - <<'EOF'
+          import sys, tempfile, os, subprocess
+          sys.path.insert(0, "tests")
+          import synth
+          d = synth.elf(synth.X64_S1_STOCK + b"\x90" * 64 + synth.X64_S2_STOCK)
+          p = os.path.join(tempfile.mkdtemp(), "agy")
+          open(p, "wb").write(d)
+          # main() читает sys.argv, поэтому запускаем как процесс
+          rc = subprocess.call([sys.executable, "agpatch.py", p])
+          assert rc == 0, rc
+          out = open(p, "rb").read()
+          assert out != d, "файл не изменился"
+          print("патч на Python", sys.version.split()[0], "работает")
+          EOF
