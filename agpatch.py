@@ -750,28 +750,49 @@ class FileLock:
         self.fh = None
 
     def __enter__(self):
+        self.fh = open(self.path, "a+b")
+        deadline = time.monotonic() + self.timeout
+        while True:
+            if self._try_lock():
+                return self
+            if time.monotonic() >= deadline:
+                self.fh.close()
+                self.fh = None
+                raise SystemExit(f"не дождался блокировки {self.path}")
+            time.sleep(0.05)
+
+    def _try_lock(self):
+        """Взять блокировку без ожидания; True — взяли.
+
+        На Unix это flock, на Windows — msvcrt.locking. Одна только Unix-ветка
+        оставляла Windows без блокировки вообще, а там автозапуск ставит ДВЕ
+        задачи Планировщика (при входе и ежечасно), и они могут совпасть.
+        """
         try:
             import fcntl
         except ImportError:
-            return self            # Windows: остаются уникальные tmp-имена
-        self.fh = open(self.path, "a+")
-        deadline = time.monotonic() + self.timeout
-        while True:
+            import msvcrt
             try:
-                fcntl.flock(self.fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                return self
+                msvcrt.locking(self.fh.fileno(), msvcrt.LK_NBLCK, 1)
+                return True
             except OSError:
-                if time.monotonic() >= deadline:
-                    self.fh.close()
-                    self.fh = None
-                    raise SystemExit(f"не дождался блокировки {self.path}")
-                time.sleep(0.05)
+                return False
+        try:
+            fcntl.flock(self.fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except OSError:
+            return False
 
     def __exit__(self, *exc):
         if self.fh:
             try:
-                import fcntl
-                fcntl.flock(self.fh.fileno(), fcntl.LOCK_UN)
+                try:
+                    import fcntl
+                    fcntl.flock(self.fh.fileno(), fcntl.LOCK_UN)
+                except ImportError:
+                    import msvcrt
+                    self.fh.seek(0)
+                    msvcrt.locking(self.fh.fileno(), msvcrt.LK_UNLCK, 1)
             finally:
                 self.fh.close()
                 self.fh = None

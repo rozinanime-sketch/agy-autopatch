@@ -558,9 +558,11 @@ class TestConcurrency(Tmp):
 class TestCli(Tmp):
 
     def _run(self, *args):
+        # encoding задан явно: на Windows text=True берёт cp1252 и падает на
+        # кириллице в выводе, хотя сама программа работает
         return subprocess.run(
             [sys.executable, os.path.join(ROOT, "agpatch.py"), *args],
-            capture_output=True, text=True)
+            capture_output=True, text=True, encoding="utf-8", errors="replace")
 
     def test_check_on_stock_exits_zero(self):
         path = self.write("agy", synth.build_x64("elf"))
