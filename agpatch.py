@@ -350,13 +350,24 @@ def text_bounds(data):
 
 
 def _elf_text(data):
-    # EI_CLASS: 1 = ELF32 (заголовок секций 40 байт), 2 = ELF64 (64 байта)
+    # EI_CLASS: 1 = ELF32 (заголовок 52 байта, секции по 40), 2 = ELF64
+    # (заголовок 64, секции по 64). EI_DATA: 1 = little-endian, 2 = big-endian.
+    # Antigravity CLI собирается только под little-endian, но если пришёл
+    # big-endian файл, молча прочитать его как LE — значит выдать мусорные
+    # смещения; поэтому честно отказываемся.
     if len(data) < 0x40:
         return None
-    ei_class = data[4]
-    if ei_class not in (1, 2):
+    ei_class, ei_data = data[4], data[5]
+    if ei_class not in (1, 2) or ei_data != 1:
         return None
-    shoff = struct.unpack_from("<Q", data, 0x28)[0]
+    if len(data) < (0x34 if ei_class == 1 else 0x40):
+        return None
+    # в ELF32 e_shoff — 4-байтовое поле по 0x20, в ELF64 — 8-байтовое по 0x28;
+    # читать ELF32 как ELF64 значило бы взять e_flags+e_ehsize как смещение
+    if ei_class == 1:
+        shoff = struct.unpack_from("<I", data, 0x20)[0]
+    else:
+        shoff = struct.unpack_from("<Q", data, 0x28)[0]
     shentsize = struct.unpack_from("<H", data, 0x3A)[0]
     shnum = struct.unpack_from("<H", data, 0x3C)[0]
     shstrndx = struct.unpack_from("<H", data, 0x3E)[0]
@@ -478,7 +489,9 @@ class GoSymbols:
         bounds = text_bounds(data)
         if not bounds:
             return
-        self.foff = bounds[0]
+        # bounds = (файловое смещение .text, его VA, размер);
+        # text_size нужен, чтобы найти конец тела ПОСЛЕДНЕЙ функции
+        self.foff, self.text_size = bounds[0], bounds[2]
         for match in PCLNTAB_MAGIC.finditer(data):
             m = match.start()
             try:
@@ -490,6 +503,11 @@ class GoSymbols:
             if not (1000 < nfunc < 2_000_000):
                 continue
             if not (0 < pc_off < len(data) - m and 0 < fn_off < len(data) - m):
+                continue
+            # порядок блоков pcHeader фиксирован: funcname идёт раньше pcln.
+            # Перепутанные поля дают правдоподобные на вид смещения, поэтому
+            # проверяем и это, а не только попадание внутрь файла
+            if not (0 < fn_off < pc_off):
                 continue
             # ptrSize=8 и minLC=1 (x86) или 4 (ARM64)
             ptr_size, min_lc = data[m + 7], data[m + 6]
@@ -504,11 +522,43 @@ class GoSymbols:
             # записей, тогда как чтение файла занимает сотни миллисекунд
             if not self._is_sorted(functab, nfunc):
                 continue
+            # магия и четыре поля ещё не доказывают, что таблица настоящая.
+            # Дополнительно требуем, чтобы у всех проверенных записей имя
+            # разрешалось: у настоящего pclntab funcoff указывает внутрь
+            # блока _func, а не куда попало. Берём выборку по краям и в
+            # середине — полный проход стоил бы ещё ~150 мс.
+            if not self._names_resolve(functab, nfunc, m + fn_off):
+                continue
             self.nfunc = nfunc
             self.functab = functab
             self.namebase = m + fn_off
             self.ok = True
             return
+
+    def _names_resolve(self, functab, nfunc, namebase, probes=17):
+        """Проверка, что записи functab действительно указывают на имена.
+
+        Настоящий pclntab даёт непустые имена для любой записи. У поддельной
+        или испорченной таблицы funcoff уводит в произвольное место файла и
+        имя либо пустое, либо мусорное. Проверяем несколько точек, а не одну:
+        единственная запись может случайно разрешиться.
+        """
+        step = max(1, nfunc // probes)
+        for i in range(0, nfunc, step):
+            funcoff = struct.unpack_from("<I", self.d, functab + i * 8 + 4)[0]
+            if not (0 < funcoff < len(self.d) - namebase):
+                return False
+            try:
+                nameoff = struct.unpack_from("<i", self.d, functab + funcoff + 4)[0]
+            except struct.error:
+                return False
+            start = namebase + nameoff
+            if not (0 <= start < len(self.d)):
+                return False
+            end = self.d.find(b"\0", start)
+            if end < 0 or end == start:
+                return False
+        return True
 
     def _is_sorted(self, functab, nfunc):
         """Таблица функций строго отсортирована по смещению.
@@ -523,9 +573,13 @@ class GoSymbols:
         except struct.error:
             return False
         prev = -1
+        # entryoff отсчитывается от начала .text, поэтому каждая запись обязана
+        # попадать внутрь секции кода: значение за её концом означает, что
+        # таблица не та (или nfunc завышен и чтение вышло за её пределы)
+        limit = self.text_size or len(self.d)
         for k in range(0, nfunc * 2, 2):       # только поля entryoff
             cur = raw[k]
-            if cur < prev:
+            if cur < prev or cur >= limit:
                 return False
             prev = cur
         return True
@@ -534,16 +588,59 @@ class GoSymbols:
         return struct.unpack_from("<I", self.d, self.functab + i * 8)[0]
 
     def name(self, i):
-        funcoff = struct.unpack_from("<I", self.d, self.functab + i * 8 + 4)[0]
-        nameoff = struct.unpack_from("<i", self.d, self.functab + funcoff + 4)[0]
+        """Имя функции номер i ("" если запись битая).
+
+        Все три смещения берутся из файла, поэтому каждое проверяется: битый
+        или намеренно испорченный pclntab не должен приводить ни к трейсбеку,
+        ни к чтению за границей данных (в Python срез не падает, но молча
+        отдаёт пустую строку или мусор, и площадка «не находится» без причины).
+        """
+        if not (0 <= i < self.nfunc):
+            return ""
+        d = self.d
+        try:
+            funcoff = struct.unpack_from("<I", d, self.functab + i * 8 + 4)[0]
+        except struct.error:
+            return ""
+        # funcoff — смещение записи _func от начала pclntab (namebase)
+        if not (0 < funcoff < len(d) - self.namebase):
+            return ""
+        # nameoff лежит в записи _func, которая адресуется от functab,
+        # а само имя — от namebase. Перепутать эти базы легко: получится
+        # пустая строка без всякой ошибки.
+        try:
+            nameoff = struct.unpack_from("<i", d, self.functab + funcoff + 4)[0]
+        except struct.error:
+            return ""
         start = self.namebase + nameoff
-        return self.d[start:self.d.find(b"\0", start)].decode("utf-8", "replace")
+        if not (0 <= start < len(d)):
+            return ""
+        end = d.find(b"\0", start)
+        if end < 0 or end - start > 4096:      # имя функции не бывает длиннее
+            return ""
+        return d[start:end].decode("utf-8", "replace")
 
     def body(self, i):
-        """(файловое смещение, длина) тела функции номер i."""
-        start = self._entry(i)
-        end = (self._entry(i + 1) if i + 1 < self.nfunc else start + 65536)
-        return self.foff + start, max(0, end - start)
+        """(файловое смещение, длина) тела функции номер i.
+
+        Для последней функции следующей границы нет, поэтому длина берётся до
+        конца секции кода, а не «до +64 КБ»: площадка могла бы оказаться за
+        этой границей и поиск по символам молча её бы пропустил.
+        """
+        if not (0 <= i < self.nfunc):
+            return 0, 0
+        # entryoff отсчитывается от начала .text, поэтому переводим обе
+        # границы в файловые смещения сразу — иначе легко сложить смещение
+        # с размером и получить правдоподобную, но неверную длину
+        begin = self.foff + self._entry(i)
+        if i + 1 < self.nfunc:
+            end = self.foff + self._entry(i + 1)
+        else:
+            end = self.foff + self.text_size     # конец секции кода
+        if end <= begin:
+            return begin, 0
+        # не выпускаем тело за пределы файла
+        return begin, min(end - begin, len(self.d) - begin)
 
     def families(self, pattern):
         """Номера функций, чьё имя подходит под pattern."""
