@@ -497,10 +497,10 @@ class GoSymbols:
             functab = m + pc_off
             if functab + nfunc * 8 > len(data):
                 continue
-            # таблица обязана быть монотонной по смещениям, иначе бинарный
-            # поиск в who() выдаст чужую функцию. Проверяем ВСЮ таблицу:
-            # 200 тысяч записей — это ~60 мс, тогда как сам разбор файла
-            # занимает секунду, экономить тут нечего
+            # таблица обязана быть монотонной: по ней сопоставляются границы
+            # функций с файловыми смещениями, и «перепутанный» порядок отдал бы
+            # чужое тело. Проверяем ВСЮ таблицу — это ~27 мс на 200 тысяч
+            # записей, тогда как чтение файла занимает сотни миллисекунд
             if not self._is_sorted(functab, nfunc):
                 continue
             self.nfunc = nfunc
@@ -537,23 +537,6 @@ class GoSymbols:
         nameoff = struct.unpack_from("<i", self.d, self.functab + funcoff + 4)[0]
         start = self.namebase + nameoff
         return self.d[start:self.d.find(b"\0", start)].decode("utf-8", "replace")
-
-    def who(self, fileoff):
-        """Имя функции, которой принадлежит файловое смещение."""
-        if not self.ok:
-            return ""
-        off = fileoff - self.foff
-        lo, hi = 0, self.nfunc - 1
-        while lo < hi:
-            mid = (lo + hi + 1) // 2
-            if self._entry(mid) <= off:
-                lo = mid
-            else:
-                hi = mid - 1
-        try:
-            return self.name(lo)
-        except (struct.error, ValueError):
-            return ""
 
     def body(self, i):
         """(файловое смещение, длина) тела функции номер i."""
