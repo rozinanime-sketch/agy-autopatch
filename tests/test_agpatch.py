@@ -895,6 +895,38 @@ class TestIdeAllMode(Tmp):
         self.assertIn("--all", r.stderr)
 
     def test_all_patches_cli_and_skips_absent_ide(self):
-        """IDE нет — это не ошибка для --all, код должен быть 0."""
-        r = self._run("--all")
+        """IDE нет — это не ошибка для --all, код должен быть 0.
+
+        Тест обязан быть герметичным: на CI никакого agy не установлено, а
+        обращение к настоящей машине означало бы «проходит только у автора».
+        Поэтому подделываем HOME с синтетическим agy в ~/.local/bin и прячем
+        системный PATH — autodetect ищет именно там.
+        """
+        home = os.path.join(self.dir, "home")
+        bindir = os.path.join(home, ".local", "bin")
+        os.makedirs(bindir)
+        agy = os.path.join(bindir, "agy")
+        with open(agy, "wb") as f:
+            f.write(synth.build_x64("elf"))
+        os.chmod(agy, 0o755)
+        env = dict(os.environ, HOME=home, PATH=os.defpath)
+        env.pop("XDG_CONFIG_HOME", None)
+        r = subprocess.run(
+            [sys.executable, os.path.join(ROOT, "agpatch.py"), "--all"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            universal_newlines=True, encoding="utf-8", errors="replace",
+            env=env, cwd=self.dir)
         self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("готово", r.stdout.lower())
+        # проверяем результат по факту, а не по тексту отчёта
+        with open(agy, "rb") as f:
+            data = f.read()
+        found = ap.scan(data, "x64", ap.GoSymbols(data))
+        self.assertEqual([len(f.patched) for f in found], [1, 1])
+        # и после патча повторный запуск не ломается
+        r2 = subprocess.run(
+            [sys.executable, os.path.join(ROOT, "agpatch.py"), "--all"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            universal_newlines=True, encoding="utf-8", errors="replace",
+            env=env, cwd=self.dir)
+        self.assertEqual(r2.returncode, 0, r2.stderr)
