@@ -1,12 +1,14 @@
-# agpatch — Antigravity CLI without the region check
+# agpatch — Antigravity without the region check
 
 **English** · [Русский](README.ru.md)
 
-A patcher for [Antigravity CLI](https://antigravity.google/cli) (`agy`) that removes
-the **client-side** region checks and survives the program updating itself.
+A patcher for [Antigravity](https://antigravity.google/) that removes the
+**client-side** region checks and survives the program updating itself.
+Patches both the CLI (`agy`) and the IDE.
 
 Works on **Linux, macOS and Windows**, on **x86-64 and ARM64**.
-It patches bytes directly — no wine, no running agy, no .NET.
+For the CLI it patches bytes directly — no wine, no running agy, no .NET. For
+the IDE it edits one JavaScript expression.
 
 ```
 $ agpatch --check
@@ -18,7 +20,7 @@ sha256:  13fb63aa43f4e046…
 already patched: x64_s1 @0x9D25994, x64_s2 @0xA505012
 ```
 
-The patch sites are located by **Go function name**, not by hard-coded byte
+The CLI patch sites are located by **Go function name**, not by hard-coded byte
 offsets, which is why they survive updates. See "A new agy release" below.
 
 ---
