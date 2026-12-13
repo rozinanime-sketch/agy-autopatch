@@ -21,7 +21,13 @@
 curl -fsSL https://raw.githubusercontent.com/rozinanime-sketch/agy-autopatch/master/install.sh | sh
 ```
 
-**Windows (без установки Python):** скачайте `agpatch.exe` из [**GitHub Releases**](https://github.com/rozinanime-sketch/agy-autopatch/releases) и запустите `agpatch.exe --all`.
+**Windows (PowerShell, без установки Python):**
+
+```powershell
+irm https://raw.githubusercontent.com/rozinanime-sketch/agy-autopatch/master/install.ps1 | iex
+```
+
+Или скачайте `agpatch.exe` из [**GitHub Releases**](https://github.com/rozinanime-sketch/agy-autopatch/releases) и запустите двойным кликом (либо `agpatch.exe --all`).
 
 ```
 $ agpatch --check

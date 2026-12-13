@@ -44,7 +44,8 @@ jobs:
         run: |
           cp agpatch.py dist/agpatch.py
           cp install.sh dist/install.sh
-          (cd dist && sha256sum agpatch.exe agpatch.py install.sh > SHA256SUMS.txt)
+          cp install.ps1 dist/install.ps1
+          (cd dist && sha256sum agpatch.exe agpatch.py install.sh install.ps1 > SHA256SUMS.txt)
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -53,4 +54,5 @@ jobs:
             dist/agpatch.exe
             dist/agpatch.py
             dist/install.sh
+            dist/install.ps1
             dist/SHA256SUMS.txt

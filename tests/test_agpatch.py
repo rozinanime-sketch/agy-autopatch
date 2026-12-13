@@ -1098,3 +1098,37 @@ class TestIdeAllMode(Tmp):
                 data = f.read()
             found = ap.scan(data, "x64", ap.GoSymbols(data))
             self.assertEqual([len(x.patched) for x in found], [1, 1])
+
+    def test_syncs_version_json_sha512_on_patch_and_restore(self):
+        """Если рядом лежит agy.version.json, sha512 обновляется при патче и откате."""
+        import hashlib
+        import json
+
+        agy = self.write("agy", synth.build_x64("elf"))
+        orig_bytes = open(agy, "rb").read()
+        orig_sha512 = hashlib.sha512(orig_bytes).hexdigest()
+        ver = os.path.join(self.dir, "agy.version.json")
+        with open(ver, "w", encoding="utf-8") as f:
+            json.dump({"version": "1.5.22", "size": len(orig_bytes), "sha512": orig_sha512}, f)
+
+        r = subprocess.run(
+            [sys.executable, os.path.join(ROOT, "agpatch.py"), agy],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            universal_newlines=True, encoding="utf-8", errors="replace",
+            cwd=self.dir)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        patched_bytes = open(agy, "rb").read()
+        with open(ver, "r", encoding="utf-8") as f:
+            meta_patched = json.load(f)
+        self.assertEqual(meta_patched["sha512"], hashlib.sha512(patched_bytes).hexdigest())
+        self.assertNotEqual(meta_patched["sha512"], orig_sha512)
+
+        rr = subprocess.run(
+            [sys.executable, os.path.join(ROOT, "agpatch.py"), "--restore", agy],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            universal_newlines=True, encoding="utf-8", errors="replace",
+            cwd=self.dir)
+        self.assertEqual(rr.returncode, 0, rr.stderr)
+        with open(ver, "r", encoding="utf-8") as f:
+            meta_restored = json.load(f)
+        self.assertEqual(meta_restored["sha512"], orig_sha512)

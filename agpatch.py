@@ -1110,6 +1110,16 @@ def write_atomic(path, buf):
             os.fsync(f.fileno())
         shutil.copystat(path, tmp)
         os.replace(tmp, path)
+    except PermissionError as e:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        if os.name == "nt":
+            raise PermissionError(
+                f"файл {path} занят запущенным процессом — "
+                f"закройте Antigravity / agy и повторите") from e
+        raise
     except BaseException:
         # не оставляем мусор в каталоге с бинарником
         try:
@@ -1243,6 +1253,33 @@ def ls_autodetect(preferred=None):
 def scan(data, arch, syms):
     """[Found] — по одной записи на площадку этой архитектуры."""
     return [Found(site, *site.locate(data, syms)) for site in SITES[arch]]
+
+
+def _sync_version_json(path, data_bytes, say):
+    """Обновляет sha512 в agy.version.json рядом с бинарником, если он есть."""
+    base = os.path.basename(path)
+    stem = base[:-4] if base.lower().endswith(".exe") else base
+    ver_path = os.path.join(os.path.dirname(path), f"{stem}.version.json")
+    if not os.path.isfile(ver_path):
+        return
+    try:
+        with open(ver_path, "r", encoding="utf-8") as f:
+            meta = json.load(f)
+    except (OSError, ValueError):
+        return
+    if not isinstance(meta, dict) or "sha512" not in meta:
+        return
+    new_sha512 = hashlib.sha512(data_bytes).hexdigest()
+    if meta.get("sha512") == new_sha512:
+        return
+    meta["sha512"] = new_sha512
+    if "size" in meta:
+        meta["size"] = len(data_bytes)
+    try:
+        write_atomic_text(ver_path, json.dumps(meta, indent=2))
+        say(f"обновлён {os.path.basename(ver_path)}")
+    except OSError:
+        pass
 
 
 def write_sidecar(path, record):
@@ -1409,6 +1446,7 @@ def apply_patch(path, data, arch, found, say, check_only):
     write_atomic(path, buf)
     record.pop("pending")
     write_sidecar(path, record)
+    _sync_version_json(path, patched_bytes, say)
     say(f"готово. новый sha256={digest[:16]}…")
     announce_signature(path, say)
     return 0
@@ -1461,9 +1499,11 @@ def undo_patch(path, data, arch, found, say):
             print("файл не пропатчен — откатывать нечего")
             return 0
 
+    restored_bytes = bytes(buf)
     write_atomic(path, buf)
     keep_sidecar_for_rest(path, record, done)
-    say(f"готово, sha256={sha256(bytes(buf))[:16]}…")
+    _sync_version_json(path, restored_bytes, say)
+    say(f"готово, sha256={sha256(restored_bytes)[:16]}…")
     announce_signature(path, say)
     return 0
 
@@ -1720,6 +1760,24 @@ def main():
     ap.add_argument("--print-ls-path", action="store_true",
                     help="напечатать найденные language_server по одному на строку")
     args = ap.parse_args()
+    double_clicked = (getattr(sys, "frozen", False) and os.name == "nt"
+                      and len(sys.argv) == 1)
+    if double_clicked:
+        # При двойном клике по agpatch.exe без флагов патчим всё и ждём Enter,
+        # иначе окно консоли закроется раньше, чем пользователь увидит вывод.
+        args.all = True
+
+    try:
+        return _dispatch(ap, args)
+    finally:
+        if double_clicked:
+            try:
+                input("\nНажмите Enter для выхода...")
+            except EOFError:
+                pass
+
+
+def _dispatch(ap, args):
 
     if args.print_path:
         # install.sh подставляет этот путь в юниты, чтобы они следили ровно

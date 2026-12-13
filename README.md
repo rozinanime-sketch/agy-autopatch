@@ -21,7 +21,13 @@ Supports **CLI (`agy`)**, **Antigravity IDE (`main.js`)**, and standalone **`lan
 curl -fsSL https://raw.githubusercontent.com/rozinanime-sketch/agy-autopatch/master/install.sh | sh
 ```
 
-**Windows (no Python required):** download `agpatch.exe` from [**GitHub Releases**](https://github.com/rozinanime-sketch/agy-autopatch/releases) and run `agpatch.exe --all`.
+**Windows (PowerShell, no Python required):**
+
+```powershell
+irm https://raw.githubusercontent.com/rozinanime-sketch/agy-autopatch/master/install.ps1 | iex
+```
+
+Or download `agpatch.exe` directly from [**GitHub Releases**](https://github.com/rozinanime-sketch/agy-autopatch/releases) and double-click it (or run `agpatch.exe --all`).
 
 ```
 $ agpatch --check
