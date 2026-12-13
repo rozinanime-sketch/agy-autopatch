@@ -840,7 +840,16 @@ class TestIdeAutodetect(Tmp):
         self.assertEqual(found, target)
 
     def test_returns_none_when_absent(self):
-        self.assertIsNone(ap.ide_autodetect("/nonexistent/main.js"))
+        real_os = ap.ide_autodetect.__globals__["os"]
+        saved_isfile = real_os.path.isfile
+        saved_listdir = real_os.listdir
+        real_os.path.isfile = lambda _p: False
+        real_os.listdir = lambda _p: []
+        try:
+            self.assertIsNone(ap.ide_autodetect("/nonexistent/main.js"))
+        finally:
+            real_os.path.isfile = saved_isfile
+            real_os.listdir = saved_listdir
 
 
 class TestIdeCli(Tmp):
@@ -940,3 +949,152 @@ class TestIdeAllMode(Tmp):
             universal_newlines=True, encoding="utf-8", errors="replace",
             env=env, cwd=self.dir)
         self.assertEqual(r2.returncode, 0, r2.stderr)
+
+    def test_patches_all_found_agy_binaries(self):
+        """Если в системе несколько agy (например, ~/.local/bin и ~/.gemini/bin), патчатся оба."""
+        home = os.path.join(self.dir, "home")
+        if os.name == "nt":
+            local = os.path.join(self.dir, "localappdata")
+            dir1 = os.path.join(local, "Programs", "antigravity-cli")
+            name = "agy.exe"
+        else:
+            dir1 = os.path.join(home, ".local", "bin")
+            name = "agy"
+            local = ""
+        dir2 = os.path.join(home, ".gemini", "bin")
+        os.makedirs(dir1)
+        os.makedirs(dir2)
+        agy1 = os.path.join(dir1, name)
+        agy2 = os.path.join(dir2, name)
+        for p in (agy1, agy2):
+            with open(p, "wb") as f:
+                f.write(synth.build_x64("elf"))
+            os.chmod(p, 0o755)
+        env = dict(os.environ, HOME=home, USERPROFILE=home, PATH=os.defpath)
+        if local:
+            env["LOCALAPPDATA"] = local
+        env.pop("XDG_CONFIG_HOME", None)
+
+        rp = subprocess.run(
+            [sys.executable, os.path.join(ROOT, "agpatch.py"), "--print-paths"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            universal_newlines=True, encoding="utf-8", errors="replace",
+            env=env, cwd=self.dir)
+        self.assertEqual(rp.returncode, 0, rp.stderr)
+        listed = [os.path.realpath(line) for line in rp.stdout.strip().splitlines() if line]
+        self.assertEqual(listed, [os.path.realpath(agy1), os.path.realpath(agy2)])
+
+        r = subprocess.run(
+            [sys.executable, os.path.join(ROOT, "agpatch.py")],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            universal_newlines=True, encoding="utf-8", errors="replace",
+            env=env, cwd=self.dir)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for p in (agy1, agy2):
+            with open(p, "rb") as f:
+                data = f.read()
+            found = ap.scan(data, "x64", ap.GoSymbols(data))
+            self.assertEqual([len(x.patched) for x in found], [1, 1])
+
+        rr = subprocess.run(
+            [sys.executable, os.path.join(ROOT, "agpatch.py"), "--restore"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            universal_newlines=True, encoding="utf-8", errors="replace",
+            env=env, cwd=self.dir)
+        self.assertEqual(rr.returncode, 0, rr.stderr)
+        for p in (agy1, agy2):
+            with open(p, "rb") as f:
+                data = f.read()
+            found = ap.scan(data, "x64", ap.GoSymbols(data))
+            self.assertEqual([len(x.stock) for x in found], [1, 1])
+
+    def test_ls_detect_patches_and_restores_even_with_single_site(self):
+        """language_server может содержать только s1 (без handleAuthResult) — патч и откат работают."""
+        home = os.path.join(self.dir, "home")
+        ext_bin = os.path.join(
+            home, ".vscode", "extensions", "google.google-antigravity-1.0.0", "bin")
+        os.makedirs(ext_bin)
+        ls_bin = os.path.join(ext_bin, "language_server_linux_x64")
+        with open(ls_bin, "wb") as f:
+            f.write(synth.elf(synth.X64_S1_STOCK))
+        os.chmod(ls_bin, 0o755)
+        # Небинарный файл с тем же префиксом должен игнорироваться
+        with open(os.path.join(ext_bin, "language_server.json"), "w") as f:
+            f.write("{}")
+
+        env = dict(os.environ, HOME=home, USERPROFILE=home, PATH=os.defpath)
+        env.pop("XDG_CONFIG_HOME", None)
+
+        rp = subprocess.run(
+            [sys.executable, os.path.join(ROOT, "agpatch.py"), "--print-ls-path"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            universal_newlines=True, encoding="utf-8", errors="replace",
+            env=env, cwd=self.dir)
+        self.assertEqual(rp.returncode, 0, rp.stderr)
+        self.assertEqual(
+            [os.path.realpath(x) for x in rp.stdout.strip().splitlines() if x],
+            [os.path.realpath(ls_bin)],
+        )
+
+        r = subprocess.run(
+            [sys.executable, os.path.join(ROOT, "agpatch.py"), "--ls"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            universal_newlines=True, encoding="utf-8", errors="replace",
+            env=env, cwd=self.dir)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        with open(ls_bin, "rb") as f:
+            data = f.read()
+        found = ap.scan(data, "x64", ap.GoSymbols(data))
+        self.assertEqual([len(x.patched) for x in found], [1, 0])
+
+        rr = subprocess.run(
+            [sys.executable, os.path.join(ROOT, "agpatch.py"), "--ls", "--restore"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            universal_newlines=True, encoding="utf-8", errors="replace",
+            env=env, cwd=self.dir)
+        self.assertEqual(rr.returncode, 0, rr.stderr)
+        with open(ls_bin, "rb") as f:
+            data = f.read()
+        found = ap.scan(data, "x64", ap.GoSymbols(data))
+        self.assertEqual([len(x.stock) for x in found], [1, 0])
+
+    def test_all_patches_cli_and_ls_together(self):
+        """--all патчит и agy, и language_server, когда оба присутствуют."""
+        home = os.path.join(self.dir, "home")
+        if os.name == "nt":
+            local = os.path.join(self.dir, "localappdata")
+            bindir = os.path.join(local, "Programs", "antigravity-cli")
+            name = "agy.exe"
+        else:
+            bindir = os.path.join(home, ".local", "bin")
+            name = "agy"
+            local = ""
+        ext_bin = os.path.join(
+            home, ".cursor", "extensions", "google.google-antigravity-2.0.0", "bin")
+        os.makedirs(bindir)
+        os.makedirs(ext_bin)
+        agy = os.path.join(bindir, name)
+        ls_bin = os.path.join(ext_bin, "language_server_linux_x64")
+        with open(agy, "wb") as f:
+            f.write(synth.build_x64("elf"))
+        with open(ls_bin, "wb") as f:
+            f.write(synth.build_x64("elf"))
+        os.chmod(agy, 0o755)
+        os.chmod(ls_bin, 0o755)
+
+        env = dict(os.environ, HOME=home, USERPROFILE=home, PATH=os.defpath)
+        if local:
+            env["LOCALAPPDATA"] = local
+        env.pop("XDG_CONFIG_HOME", None)
+
+        r = subprocess.run(
+            [sys.executable, os.path.join(ROOT, "agpatch.py"), "--all"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            universal_newlines=True, encoding="utf-8", errors="replace",
+            env=env, cwd=self.dir)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for p in (agy, ls_bin):
+            with open(p, "rb") as f:
+                data = f.read()
+            found = ap.scan(data, "x64", ap.GoSymbols(data))
+            self.assertEqual([len(x.patched) for x in found], [1, 1])

@@ -1,15 +1,27 @@
-# agpatch — Antigravity без проверки региона
+# agy-autopatch (`agpatch`) — снятие проверки региона в Google Antigravity
 
 [English](README.md) · **Русский**
 
-Патчер для [Antigravity](https://antigravity.google/), который снимает
-**клиентские** проверки доступности региона и сам переживает обновления.
-Патчит и CLI (`agy`), и IDE.
+[![Tests](https://github.com/rozinanime-sketch/agy-autopatch/actions/workflows/tests.yml/badge.svg)](https://github.com/rozinanime-sketch/agy-autopatch/actions/workflows/tests.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-Работает на **Linux, macOS и Windows**, на **x86-64 и ARM64**.
-У CLI патчится машинный код напрямую — без wine, без запущенного agy, без .NET.
-У IDE правится одно выражение в JavaScript.
-Патчит байты напрямую — не нужен ни wine, ни запущенный agy, ни .NET.
+Патчер для **[Google Antigravity](https://antigravity.google/)**, который снимает **клиентские** проверки региона и eligibility (`"not available in your location"`, `"Unable to verify account eligibility"`) и **переживает обновления программы**.
+
+Поддерживает **CLI (`agy`)**, **Antigravity IDE (`main.js`)** и отдельные бинарники **`language_server`** (расширения VS Code / Cursor / Windsurf / Antigravity) на **Linux, macOS и Windows (x86-64 и ARM64)**.
+
+* **Ноль зависимостей:** один скрипт на стандартной библиотеке Python 3.6+ (`agpatch.py`), либо готовый **`agpatch.exe`** для Windows (в разделе [Releases](https://github.com/rozinanime-sketch/agy-autopatch/releases)).
+* **Переживает обновления:** ищет Go-функции по таблице символов `pclntab` вместо хрупких фиксированных смещений и автоматически перепатчивается через `systemd --user` (`path`-юнит), `launchd` (`WatchPaths`) или Планировщик Windows.
+* **Патчит все установленные копии:** находит сразу все `agy` в системе (например, и `~/.local/bin/agy`, и `~/.gemini/bin/agy`), IDE и `language_server` одной командой (`--all`).
+
+## Быстрая установка
+
+**Linux / macOS / Git Bash (одной строкой):**
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/rozinanime-sketch/agy-autopatch/master/install.sh | sh
+```
+
+**Windows (без установки Python):** скачайте `agpatch.exe` из [**GitHub Releases**](https://github.com/rozinanime-sketch/agy-autopatch/releases) и запустите `agpatch.exe --all`.
 
 ```
 $ agpatch --check
@@ -21,24 +33,49 @@ sha256:  13fb63aa43f4e046…
 уже пропатчено: x64_s1 @0x9D25994, x64_s2 @0xA505012
 ```
 
-Площадки в CLI ищутся по именам Go-функций, а не по жёстким смещениям байтов —
-поэтому переживают обновления. Подробнее в разделе «Новая версия agy».
+---
+
+## Как именно обходится клиентская защита
+
+Antigravity поставляется в трёх видах, и `agpatch` работает с каждым на том уровне, где сидит проверка:
+
+```
+┌─────────────────────────────────────────────────────────────────────────┐
+│ 1. Antigravity CLI (agy) и отдельный language_server (Go-бинарники)     │
+│    Разбор ELF/PE/Mach-O -> таблица символов Go pclntab -> поиск тела:   │
+│      • authclient.(*PersonalAuthValidator).Validate  (x64_s1 / arm64_a1)│
+│      • authclient.checkEnterpriseOnboarding                             │
+│      • backend.(*ServerBackend).handleAuthResult.func1 (x64_s2/arm64_a2)│
+│    Чтение регистра прямо из байтов инструкции -> принудительно valid    │
+│    auth / пропуск сброса по eligibility. Правка байтов той же длины     │
+│    + сохранение оригинала в .agpatch.json для побайтового отката.       │
+├─────────────────────────────────────────────────────────────────────────┤
+│ 2. Antigravity IDE (Electron / форк VS Code)                            │
+│    resources/app/out/main.js:                                           │
+│      resetIsTierGCPTos(),this._*.isGoogleInternal  ->  ... ,true        │
+│    Очистка кэша байткода V8 (CachedData, Code Cache/js) + ad-hoc        │
+│    переподпись бандла на macOS, чтобы изменённый JS реально выполнился. │
+├─────────────────────────────────────────────────────────────────────────┤
+│ 3. Выживание при обновлениях                                            │
+│    Linux systemd --user (.path) / macOS launchd (WatchPaths) / Windows  │
+│    schtasks следят за всеми найденными agy, IDE и language_server.      │
+└─────────────────────────────────────────────────────────────────────────┘
+```
+
+Поскольку Go-площадки ищутся по **имени функции** в `pclntab`, а регистр считывается из самой инструкции, сдвиги стека между версиями (например, `[rsp+0x70]` → `[rsp+0x78]` между `1.5.18` и `1.5.22`) патчер не ломают.
 
 ---
 
-## Сначала главное: чего этот патч НЕ делает
+## Границы: чего этот патч НЕ делает
 
-**Он не заменяет VPN для Gemini-моделей.**
-
-Проверок две, и они живут в разных местах:
+**Он не заменяет VPN/прокси для серверных проверок по IP.**
 
 | Проверка | Где | Снимается патчем |
 |---|---|---|
-| Экран «not available in your location» | в клиенте | **да** |
+| «not available in your location» / «Unable to verify account eligibility» | в клиенте | **да** |
 | `400 User location is not supported for the API use.` | на сервере Google | **нет** |
 
-Строки `User location is not supported` в бинарнике нет вообще — её формирует
-сервер, решение принимается по IP. Проверено на реальном IP в России (без прокси):
+Строки `User location is not supported` в бинарнике нет вообще — её возвращает сервер Google по вашему IP. Проверено на реальном российском IP без прокси:
 
 ```
 claude-sonnet-4-6     -> WORKS
@@ -46,21 +83,14 @@ gpt-oss-120b-medium   -> WORKS
 gemini-3.8-flash-low  -> FAILED_PRECONDITION (code 400)
 ```
 
-То есть после патча **не-Gemini модели работают без VPN, Gemini — нет**.
+То есть после патча **не-Gemini модели работают без VPN; для Gemini нужен прокси или VPN**.
 
-> **Важно про аккаунт.** Набор доступных моделей приходит с сервера
-> (`fetchAvailableModels`) и от патча не зависит. В конце ноября 2026 аккаунт
-> получал Gemini, Claude и gpt-oss; с 2 декабря тот же аккаунт видит в `agy models`
-> только четыре Gemini — Claude и gpt-oss убрали на стороне Google. Проверено и на
-> 1.5.18, и на 1.5.22, так что дело не в версии CLI. Если модели нет в каталоге,
-> ключ `--model` вернёт `model X is not recognized`, и никакой патч этого не
-> изменит. Появится ли она снова — зависит от Google и от вашего IP, а не от
-> бинарника.
+<details>
+<summary>Заметка про доступность моделей на стороне сервера</summary>
 
-Если нужен именно Gemini, нужен прокси или VPN; патч этому не мешает и не помогает.
+Набор доступных моделей приходит с сервера (`fetchAvailableModels`) и от патча не зависит. В конце ноября 2026 аккаунт получал Gemini, Claude и gpt-oss; со 2 декабря тот же аккаунт видел в `agy models` только Gemini — Claude и gpt-oss убрали на стороне Google (проверено и на 1.5.18, и на 1.5.22). Если модели нет в каталоге, `--model` вернёт `model X is not recognized`, и локальный патч этого не изменит.
 
-Если в описании другого патчера вы видите «запускайте через VPN, ошибка со скрина
-больше не появится» — это ровно та же картина: экран уходит, серверный отказ остаётся.
+</details>
 
 ---
 
@@ -107,12 +137,15 @@ curl -fsSL https://raw.githubusercontent.com/rozinanime-sketch/agy-autopatch/mas
 ## Ручное использование
 
 ```sh
-agpatch                 # пропатчить (путь ищется автоматически)
+agpatch                 # пропатчить все найденные бинарники agy
+agpatch --all           # CLI, Antigravity IDE и language_server
+agpatch --ide           # только Antigravity IDE (main.js)
+agpatch --ls            # только отдельные бинарники language_server
 agpatch --check         # только показать состояние
 agpatch --restore       # снять патч
 agpatch /путь/к/agy     # указать бинарник явно
 agpatch --quiet         # молчать, если уже пропатчено (для автопатча)
-agpatch --status        # одна строка: пропатчен ли и включён ли автопатч
+agpatch --status        # по одной строке на бинарник: патч и автопатч
 agpatch --no-notify     # не показывать уведомление при неудаче
 ```
 

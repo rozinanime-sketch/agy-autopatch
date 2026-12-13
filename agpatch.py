@@ -34,6 +34,7 @@ linux_arm64, linux_arm64_musl, darwin_amd64, darwin_arm64, windows_amd64,
 windows_arm64 — по одной площадке каждого вида, цикл «патч → откат» побайтово.
 """
 import argparse
+import glob
 import hashlib
 import io
 import itertools
@@ -1130,11 +1131,11 @@ def resign_macos(path):
         return "codesign не найден — подпишите вручную"
 
 
-def autodetect(preferred=None):
-    """Ищет бинарник agy там, куда его ставит официальный установщик.
+def autodetect_all(preferred=None):
+    """Ищет все бинарники agy там, куда их ставит официальный установщик.
 
-    `preferred` — путь, который надо проверить первым (его передаёт
-    install.sh, чтобы юниты следили за тем же файлом, что и инсталлятор).
+    Возвращает список уникальных (по realpath) существующих и читаемых путей
+    в порядке приоритета. Если ничего не найдено — завершается с ошибкой.
     """
     name = "agy.exe" if os.name == "nt" else "agy"
     home = os.path.expanduser("~")
@@ -1151,10 +1152,88 @@ def autodetect(preferred=None):
             os.path.join(home, ".local", "bin"), os.path.join(home, "bin"),
             "/usr/local/bin", "/opt/homebrew/bin", "/usr/bin")]
     cands.append(os.path.join(home, ".gemini", "bin", name))
+
+    found = []
+    seen = set()
     for c in filter(None, cands):
         if os.path.isfile(c) and os.access(c, os.R_OK):
-            return c
-    sys.exit("не нашёл бинарник agy — укажите путь аргументом")
+            real = os.path.realpath(c)
+            if real not in seen:
+                seen.add(real)
+                found.append(c)
+    if not found:
+        sys.exit("не нашёл бинарник agy — укажите путь аргументом")
+    return found
+
+
+def autodetect(preferred=None):
+    """Ищет основной бинарник agy (первый из найденных в системе)."""
+    return autodetect_all(preferred)[0]
+
+
+def _is_native_binary(path):
+    """True, если файл похож на ELF, PE или Mach-O (не скрипт и не JSON)."""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(4)
+    except OSError:
+        return False
+    return (head.startswith(b"\x7fELF") or head.startswith(b"MZ") or
+            head in (b"\xfe\xed\xfa\xce", b"\xce\xfa\xed\xfe",
+                     b"\xfe\xed\xfa\xcf", b"\xcf\xfa\xed\xfe",
+                     b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca"))
+
+
+def ls_autodetect(preferred=None):
+    """Ищет все бинарники language_server (VS Code extension, Cursor, IDE).
+
+    Возвращает список уникальных (по realpath) нативных бинарников.
+    """
+    home = os.path.expanduser("~")
+    patterns = []
+    if preferred:
+        patterns.append(preferred)
+
+    ext_roots = [
+        os.path.join(home, ".vscode", "extensions"),
+        os.path.join(home, ".vscode-oss", "extensions"),
+        os.path.join(home, ".vscode-insiders", "extensions"),
+        os.path.join(home, ".cursor", "extensions"),
+        os.path.join(home, ".windsurf", "extensions"),
+        os.path.join(home, ".antigravity", "extensions"),
+    ]
+    for root in ext_roots:
+        patterns.append(os.path.join(root, "google.google-antigravity-*", "**", "language_server*"))
+        patterns.append(os.path.join(root, "antigravity*", "**", "language_server*"))
+
+    ide_main = ide_autodetect()
+    if ide_main:
+        # resources/app/out/main.js -> resources/app/extensions/antigravity*/**/language_server*
+        app_dir = os.path.dirname(os.path.dirname(ide_main))
+        patterns.append(os.path.join(app_dir, "extensions", "antigravity*", "**", "language_server*"))
+
+    patterns += [
+        os.path.join(home, ".gemini", "bin", "language_server*"),
+        os.path.join(home, ".gemini", "antigravity", "**", "language_server*"),
+        os.path.join(home, ".gemini", "antigravity-cli", "bin", "language_server*"),
+    ]
+
+    found = []
+    seen = set()
+    for pat in patterns:
+        # recursive=True поддерживается с Python 3.5+
+        for c in sorted(glob.glob(pat, recursive=True)):
+            if not os.path.isfile(c) or not os.access(c, os.R_OK):
+                continue
+            if c.endswith(".json") or c.endswith(".agpatch"):
+                continue
+            if not _is_native_binary(c):
+                continue
+            real = os.path.realpath(c)
+            if real not in seen:
+                seen.add(real)
+                found.append(c)
+    return found
 
 
 # ══════════════════════════════════════════════════════════════════════════
@@ -1530,9 +1609,11 @@ def status_line(path, data, arch, found, syms):
     # произвольного файла про него говорить нечего — иначе человек решит, что
     # systemd патчит и этот бинарник.
     try:
-        managed = os.path.realpath(path) == os.path.realpath(autodetect())
+        managed_set = {os.path.realpath(p) for p in autodetect_all()}
     except SystemExit:
-        managed = False
+        managed_set = set()
+    managed_set.update(os.path.realpath(p) for p in ls_autodetect())
+    managed = os.path.realpath(path) in managed_set
     tail = f" · автопатч {autostart_state()}" if managed else ""
     return (f"{state}: {path} ({arch}, {len(data) // 1024 // 1024} МБ){tail}")
 
@@ -1618,8 +1699,10 @@ def main():
                          "(по умолчанию ищутся автоматически)")
     ap.add_argument("--ide", action="store_true",
                     help="работать с Antigravity IDE вместо CLI")
+    ap.add_argument("--ls", action="store_true",
+                    help="работать с бинарниками language_server (VS Code / IDE)")
     ap.add_argument("--all", action="store_true",
-                    help="CLI и IDE сразу")
+                    help="CLI, IDE и language_server сразу")
     ap.add_argument("--check", action="store_true", help="только показать состояние")
     ap.add_argument("--restore", action="store_true", help="снять патч")
     ap.add_argument("--quiet", action="store_true",
@@ -1629,9 +1712,13 @@ def main():
     ap.add_argument("--no-notify", action="store_true",
                     help="не показывать уведомление при неудаче")
     ap.add_argument("--print-path", action="store_true",
-                    help="напечатать найденный бинарник и выйти (для установщика)")
+                    help="напечатать основной найденный бинарник и выйти (для установщика)")
+    ap.add_argument("--print-paths", action="store_true",
+                    help="напечатать все найденные бинарники agy по одному на строку")
     ap.add_argument("--print-ide-path", action="store_true",
                     help="напечатать main.js IDE и выйти (пусто, если IDE нет)")
+    ap.add_argument("--print-ls-path", action="store_true",
+                    help="напечатать найденные language_server по одному на строку")
     args = ap.parse_args()
 
     if args.print_path:
@@ -1640,31 +1727,48 @@ def main():
         print(os.path.abspath(os.path.expanduser(args.path or autodetect())))
         return 0
 
+    if args.print_paths:
+        paths = ([os.path.abspath(os.path.expanduser(args.path))]
+                 if args.path else [os.path.abspath(p) for p in autodetect_all()])
+        for p in paths:
+            print(p)
+        return 0
+
     if args.print_ide_path:
         found = ide_autodetect(args.path)
         print(os.path.abspath(found) if found else "")
         return 0 if found else 1
 
-    # --all обрабатывает оба продукта и возвращает худший код: иначе
-    # сломанный IDE скрылся бы за успехом CLI. Позиционный путь при этом
-    # запрещён: он бессмыслен, когда продуктов два — и раньше уходил в оба,
-    # из-за чего main.js пытались разобрать как ELF.
+    if args.print_ls_path:
+        paths = ([os.path.abspath(os.path.expanduser(args.path))]
+                 if args.path else [os.path.abspath(p) for p in ls_autodetect()])
+        for p in paths:
+            print(p)
+        return 0 if paths else 1
+
+    # --all обрабатывает все продукты и возвращает худший код: иначе
+    # сломанный IDE/LS скрылся бы за успехом CLI. Позиционный путь при этом
+    # запрещён: он бессмыслен, когда продуктов несколько.
     if args.all:
         if args.path:
-            ap.error("с --all путь не указывается: CLI и IDE ищутся сами "
-                     "(для одного продукта используйте путь без --all)")
+            ap.error("с --all путь не указывается: CLI, IDE и language_server "
+                     "ищутся сами (для одного продукта используйте путь без --all)")
         rc = 0
-        for one in (_run_cli_for, _run_ide_for):
+        for one in (_run_cli_for, _run_ide_for, _run_ls_for):
             rc = max(rc, one(args))
         return rc
 
     if args.ide:
         return _run_ide_for(args)
+    if args.ls:
+        return _run_ls_for(args)
     return _run_cli_for(args)
 
 
-def _cli_target(args):
-    return os.path.abspath(os.path.expanduser(args.path or autodetect()))
+def _cli_targets(args):
+    if args.path:
+        return [os.path.abspath(os.path.expanduser(args.path))]
+    return [os.path.abspath(p) for p in autodetect_all()]
 
 
 def _ide_target(args):
@@ -1672,17 +1776,50 @@ def _ide_target(args):
     return os.path.abspath(found) if found else None
 
 
-def _run_cli_for(args):
-    path = _cli_target(args)
-    if not os.path.isfile(path):
-        sys.exit(f"нет файла: {path}")
+def _ls_targets(args):
+    if args.path:
+        return [os.path.abspath(os.path.expanduser(args.path))]
+    return [os.path.abspath(p) for p in ls_autodetect()]
 
-    # Блокировка берётся ДО чтения: иначе два процесса могут прочитать один
-    # и тот же исходный файл, и второй запишет поверх первого
-    if args.status or args.check:
-        return _run(path, args)          # только чтение — блокировка не нужна
-    with FileLock(path):
-        return _run(path, args)
+
+def _run_ls_for(args):
+    paths = _ls_targets(args)
+    if not paths:
+        msg = ("language_server не найден. Укажите путь вручную: "
+               "agpatch --ls /путь/к/language_server")
+        if args.all:
+            return 0
+        print(msg, file=sys.stderr)
+        return 1
+    rc = 0
+    for path in paths:
+        if not os.path.isfile(path):
+            sys.exit(f"нет файла: {path}")
+        if args.status or args.check:
+            one_rc = _run(path, args, optional_missing=True)
+        else:
+            with FileLock(path):
+                one_rc = _run(path, args, optional_missing=True)
+        rc = max(rc, one_rc)
+    return rc
+
+
+def _run_cli_for(args):
+    paths = _cli_targets(args)
+    rc = 0
+    for path in paths:
+        if not os.path.isfile(path):
+            sys.exit(f"нет файла: {path}")
+
+        # Блокировка берётся ДО чтения: иначе два процесса могут прочитать один
+        # и тот же исходный файл, и второй запишет поверх первого
+        if args.status or args.check:
+            one_rc = _run(path, args)          # только чтение — блокировка не нужна
+        else:
+            with FileLock(path):
+                one_rc = _run(path, args)
+        rc = max(rc, one_rc)
+    return rc
 
 
 def _run_ide_for(args):
@@ -1717,7 +1854,7 @@ def _run_ide_for(args):
         return ide_apply(path, data, say)
 
 
-def _run(path, args):
+def _run(path, args, optional_missing=False):
     with open(path, "rb") as f:
         data = f.read()
 
@@ -1729,15 +1866,25 @@ def _run(path, args):
     say = (lambda *x: None) if args.quiet else print
     syms = GoSymbols(data)
     found = scan(data, arch, syms)
+    if optional_missing:
+        # В отдельном language_server часть CLI-проверок (например, handleAuthResult)
+        # может отсутствовать: патчим все однозначно найденные площадки, если
+        # нашлась хотя бы одна и нет неоднозначных совпадений.
+        ambiguous = [f.site.id for f in found if f.total > 1]
+        matched = [f for f in found if f.total == 1]
+        active = matched if (matched and not ambiguous) else found
+    else:
+        active = found
+
     # --status печатает ровно одну строку, поэтому отчёт не нужен
     if not args.status:
-        report(path, data, arch, fmt, found, syms, say)
+        report(path, data, arch, fmt, active, syms, say)
 
     if args.status:
-        print(status_line(path, data, arch, found, syms))
+        print(status_line(path, data, arch, active, syms))
         return 0
 
-    missing = [f.site.id for f in found if f.total != 1]
+    missing = [f.site.id for f in active if f.total != 1]
     if missing:
         msg = (f"площадки не найдены однозначно: {missing}. Версия изменилась — "
                f"нужна новая сигнатура (см. README). Файл не изменён.")
@@ -1749,8 +1896,8 @@ def _run(path, args):
         return 1
 
     if args.restore:
-        return undo_patch(path, data, arch, found, say)
-    return apply_patch(path, data, arch, found, say, args.check)
+        return undo_patch(path, data, arch, active, say)
+    return apply_patch(path, data, arch, active, say, args.check)
 
 
 if __name__ == "__main__":

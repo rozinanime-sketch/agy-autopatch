@@ -79,10 +79,13 @@ else
 fi
 say "установлен патчер: $PATCHER"
 
-# Какой именно бинарник будет патчиться — тот же путь попадает в юниты,
-# иначе при нестандартном PREFIX/установке systemd следил бы не за тем файлом.
-AGY_PATH=$("$PATCHER" --print-path) || die "не удалось определить путь к agy"
-say "бинарник agy: $AGY_PATH"
+# Какие бинарники будут патчиться — те же пути попадают в юниты,
+# иначе при нестандартном PREFIX/установке systemd следил бы не за всеми файлами.
+AGY_PATHS=$("$PATCHER" --print-paths 2>/dev/null || "$PATCHER" --print-path) || die "не удалось определить путь к agy"
+[ -n "$AGY_PATHS" ] || die "не удалось определить путь к agy"
+printf '%s\n' "$AGY_PATHS" | while IFS= read -r p; do
+    [ -n "$p" ] && say "бинарник agy: $p"
+done
 
 # Antigravity IDE — отдельный продукт с собственной проверкой в JavaScript.
 # Если IDE не установлена, это не ошибка: юнит просто не будет за ней следить.
@@ -91,6 +94,15 @@ if [ -n "$IDE_PATH" ]; then
     say "Antigravity IDE: $IDE_PATH"
 else
     say "Antigravity IDE не найдена — патчится только CLI"
+fi
+
+# Отдельный language_server (VS Code extension, Antigravity 2.0) — если есть,
+# добавляем его в автопатч наравне с agy и IDE.
+LS_PATHS=$("$PATCHER" --print-ls-path 2>/dev/null || true)
+if [ -n "$LS_PATHS" ]; then
+    printf '%s\n' "$LS_PATHS" | while IFS= read -r p; do
+        [ -n "$p" ] && say "language_server: $p"
+    done
 fi
 
 # Проверяем, что патчер видит бинарник и находит обе площадки.
@@ -132,6 +144,15 @@ IOSchedulingClass=idle
 [Install]
 WantedBy=default.target
 EOF
+        AGY_WATCH=""
+        while IFS= read -r p; do
+            [ -n "$p" ] && AGY_WATCH="$AGY_WATCH
+PathChanged=$p
+PathModified=$p"
+        done <<EOF
+$AGY_PATHS
+$LS_PATHS
+EOF
         IDE_WATCH=""
         if [ -n "$IDE_PATH" ]; then
             IDE_WATCH="PathChanged=$IDE_PATH
@@ -141,9 +162,7 @@ PathModified=$IDE_PATH"
 [Unit]
 Description=Следить за обновлением agy и Antigravity IDE
 
-[Path]
-PathChanged=$AGY_PATH
-PathModified=$AGY_PATH
+[Path]$AGY_WATCH
 $IDE_WATCH
 Unit=agpatch.service
 
@@ -162,6 +181,13 @@ EOF
         # WatchPaths срабатывает на изменение бинарника, RunAtLoad — при входе.
         # StartInterval не нужен по той же причине, что и таймер в systemd.
         mkdir -p "$LAUNCHD"
+        AGY_WATCH_PLIST=""
+        while IFS= read -r p; do
+            [ -n "$p" ] && AGY_WATCH_PLIST="$AGY_WATCH_PLIST<string>$p</string>"
+        done <<EOF
+$AGY_PATHS
+$LS_PATHS
+EOF
         IDE_WATCH_PLIST=""
         if [ -n "$IDE_PATH" ]; then
             IDE_WATCH_PLIST="<string>$IDE_PATH</string>"
@@ -173,9 +199,9 @@ EOF
 <dict>
     <key>Label</key><string>$LABEL</string>
     <key>ProgramArguments</key>
-    <array><string>$PATCHER</string><string>--quiet</string></array>
+    <array><string>$PATCHER</string><string>--all</string><string>--quiet</string></array>
     <key>WatchPaths</key>
-    <array><string>$AGY_PATH</string>$IDE_WATCH_PLIST</array>
+    <array>$AGY_WATCH_PLIST$IDE_WATCH_PLIST</array>
     <key>RunAtLoad</key><true/>
     <key>StandardErrorPath</key><string>$HOME/Library/Logs/agpatch.log</string>
 </dict>
