@@ -1101,6 +1101,33 @@ class FileLock:
         return False
 
 
+def _stop_windows_process(path):
+    """На Windows завершает процесс, запущенный из `path`, чтобы снять блокировку файла."""
+    if os.name != "nt":
+        return False
+    target = os.path.realpath(path)
+    ps = (
+        "$t = $env:AGPATCH_TARGET; "
+        "$p = Get-CimInstance Win32_Process | Where-Object { "
+        "$_.ExecutablePath -and ($_.ExecutablePath -ieq $t) }; "
+        "if ($p) { $p | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }; exit 0 } "
+        "exit 1"
+    )
+    env = dict(os.environ, AGPATCH_TARGET=target)
+    try:
+        r = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", ps],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            env=env, timeout=10,
+        )
+        if r.returncode == 0:
+            time.sleep(0.3)
+            return True
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return False
+
+
 def write_atomic(path, buf):
     tmp = _temp_beside(path)
     try:
@@ -1109,7 +1136,13 @@ def write_atomic(path, buf):
             f.flush()
             os.fsync(f.fileno())
         shutil.copystat(path, tmp)
-        os.replace(tmp, path)
+        try:
+            os.replace(tmp, path)
+        except PermissionError:
+            if os.name == "nt" and _stop_windows_process(path):
+                os.replace(tmp, path)
+            else:
+                raise
     except PermissionError as e:
         try:
             os.unlink(tmp)
@@ -1759,7 +1792,11 @@ def main():
                     help="напечатать main.js IDE и выйти (пусто, если IDE нет)")
     ap.add_argument("--print-ls-path", action="store_true",
                     help="напечатать найденные language_server по одному на строку")
+    ap.add_argument("--gui", action="store_true",
+                    help="открыть простое графическое окно (tkinter)")
     args = ap.parse_args()
+    if args.gui:
+        return _run_gui()
     double_clicked = (getattr(sys, "frozen", False) and os.name == "nt"
                       and len(sys.argv) == 1)
     if double_clicked:
@@ -1775,6 +1812,73 @@ def main():
                 input("\nНажмите Enter для выхода...")
             except EOFError:
                 pass
+
+
+def _run_gui():
+    try:
+        import threading
+        import tkinter as tk
+        from tkinter import scrolledtext
+    except ImportError:
+        sys.exit("tkinter не установлен — используйте CLI: agpatch --all")
+
+    base_cmd = ([sys.executable] if getattr(sys, "frozen", False)
+                else [sys.executable, os.path.abspath(__file__)])
+
+    root = tk.Tk()
+    root.title("agpatch — Antigravity Region Bypass")
+    root.geometry("680x420")
+
+    top = tk.Frame(root, padx=10, pady=10)
+    top.pack(fill=tk.X)
+
+    out = scrolledtext.ScrolledText(root, wrap=tk.WORD, font=("Consolas", 10))
+    out.pack(fill=tk.BOTH, expand=True, padx=10, pady=(0, 10))
+
+    buttons = []
+
+    def append(text):
+        out.insert(tk.END, text)
+        out.see(tk.END)
+
+    def run_action(flags):
+        for b in buttons:
+            b.config(state=tk.DISABLED)
+        out.delete("1.0", tk.END)
+        append(f"$ agpatch {' '.join(flags)}\n\n")
+
+        def worker():
+            try:
+                r = subprocess.run(
+                    base_cmd + flags,
+                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                    universal_newlines=True, encoding="utf-8", errors="replace",
+                )
+                msg = (r.stdout or "") + f"\n[код выхода: {r.returncode}]\n"
+            except Exception as e:
+                msg = f"Ошибка запуска: {e}\n"
+            root.after(0, lambda: finish(msg))
+
+        def finish(msg):
+            append(msg)
+            for b in buttons:
+                b.config(state=tk.NORMAL)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    for title, flags in (
+        ("Пропатчить всё (--all)", ["--all"]),
+        ("Проверить (--all --check)", ["--all", "--check"]),
+        ("Откатить (--all --restore)", ["--all", "--restore"]),
+    ):
+        btn = tk.Button(top, text=title, padx=10, pady=5,
+                        command=lambda f=flags: run_action(f))
+        btn.pack(side=tk.LEFT, padx=(0, 8))
+        buttons.append(btn)
+
+    root.after(100, lambda: run_action(["--all", "--check"]))
+    root.mainloop()
+    return 0
 
 
 def _dispatch(ap, args):

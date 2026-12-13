@@ -1,0 +1,52 @@
+{
+  "name": "agy-autopatch",
+  "displayName": "Antigravity Region Patch (agpatch)",
+  "description": "Status bar and commands for agpatch: remove client-side region checks in Antigravity CLI, IDE, and language_server.",
+  "version": "1.0.2",
+  "publisher": "rozinanime-sketch",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/rozinanime-sketch/agy-autopatch"
+  },
+  "engines": {
+    "vscode": "^1.75.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "agpatch.apply",
+        "title": "agpatch: Apply Region Patch (--all)"
+      },
+      {
+        "command": "agpatch.check",
+        "title": "agpatch: Check Patch Status"
+      },
+      {
+        "command": "agpatch.restore",
+        "title": "agpatch: Restore Original (--restore)"
+      },
+      {
+        "command": "agpatch.showLog",
+        "title": "agpatch: Show Output Log"
+      }
+    ],
+    "configuration": {
+      "title": "agpatch",
+      "properties": {
+        "agpatch.executablePath": {
+          "type": "string",
+          "default": "",
+          "description": "Optional path to agpatch / agpatch.exe (auto-detected if empty)."
+        }
+      }
+    }
+  }
+}

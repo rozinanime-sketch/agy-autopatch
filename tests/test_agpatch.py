@@ -1132,3 +1132,32 @@ class TestIdeAllMode(Tmp):
         with open(ver, "r", encoding="utf-8") as f:
             meta_restored = json.load(f)
         self.assertEqual(meta_restored["sha512"], orig_sha512)
+
+    def test_write_atomic_retries_after_stopping_windows_process(self):
+        """На Windows при PermissionError останавливается процесс и запись повторяется."""
+        target = self.write("agy.exe", b"old")
+        real_os = ap.write_atomic.__globals__["os"]
+        saved_name = real_os.name
+        saved_replace = real_os.replace
+        saved_stop = ap._stop_windows_process
+        attempts = [0]
+
+        def fake_replace(src, dst):
+            attempts[0] += 1
+            if attempts[0] == 1:
+                raise PermissionError("locked")
+            return saved_replace(src, dst)
+
+        real_os.name = "nt"
+        real_os.replace = fake_replace
+        ap._stop_windows_process = lambda p: True
+        try:
+            ap.write_atomic(target, b"new")
+        finally:
+            real_os.name = saved_name
+            real_os.replace = saved_replace
+            ap._stop_windows_process = saved_stop
+
+        self.assertEqual(attempts[0], 2)
+        with open(target, "rb") as f:
+            self.assertEqual(f.read(), b"new")
