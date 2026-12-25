@@ -52,6 +52,10 @@ Antigravity ships across three different targets, and `agpatch` handles each one
 │      • authclient.(*PersonalAuthValidator).Validate  (x64_s1 / arm64_a1)│
 │      • authclient.checkEnterpriseOnboarding                             │
 │      • backend.(*ServerBackend).handleAuthResult.func1 (x64_s2/arm64_a2)│
+│      • unified plan selection (agy 1.6+, optional, x64_u1..u6)          │
+│        usesLoginPlanSelection / checkFreeTierEligibility                │
+│        ValidateConsumerPlan / HasEligibilityBlock                       │
+│        ShouldStartUnifiedPlanSelection                                  │
 │    Decode register from instruction bytes -> force valid auth / skip    │
 │    eligibility drop. Same-length machine-code patch + .agpatch.json     │
 ├─────────────────────────────────────────────────────────────────────────┤
@@ -324,8 +328,34 @@ keep working while the next `agy login` lands in the new flow:
 
 The old client-side gates (`PersonalAuthValidator.Validate`,
 `handleAuthResult.func1`) are still in 1.6.4 and are still patched by this
-patcher. The new unified path has not been patched yet: its refusal arrives from
-the server and is outside the scope of a binary patch.
+patcher.
+
+### The plan-selection gates (x64_u1..u6, agy 1.6+)
+
+The *client* half of the unified path is now patched as well. These six sites
+exist only in 1.6.x, so they are marked `optional`: on 1.5.22 their absence is
+not an error, and an older binary is patched exactly as before.
+
+| id | function | what the patch does |
+|----|----------|---------------------|
+| `x64_u1` | `authclient.unifiedLoginFlow.usesLoginPlanSelection` | `mov eax,1` → `xor eax,eax` (false) |
+| `x64_u2` | `authclient.(*unifiedLoginFlow).usesLoginPlanSelection` | same, keeping the nil check |
+| `x64_u3` | `authclient.checkFreeTierEligibility` | `xor eax,eax; ret` (false) |
+| `x64_u4` | `authclient.ValidateConsumerPlan` | `je ok` → `jmp ok`, the consumer probe always passes |
+| `x64_u5` | `store.(*Store).HasEligibilityBlock` | `xor eax,eax; ret` (no block) |
+| `x64_u6` | `store.(*Store).ShouldStartUnifiedPlanSelection` | `xor eax,eax; ret` (no plan picker) |
+
+`backend.(*ServerBackend).NeedsPlanSelection` reads the flow through
+`authclient.(*AuthClient).UsesPlanSelection`, which calls the flow method from
+`x64_u1`/`x64_u2`, so patching those two switches the whole check off.
+
+What a binary patch cannot reach is the **server** answer. With all eight sites
+patched, `agy -p` still returns
+`FAILED_PRECONDITION (code 400): User location is not supported for the API
+use.`, and the **stock** 1.6.4 returns exactly the same error; the log shows
+`aicode_scope.go: LOCATION_NOT_ELIGIBLE` followed by the CCPA fallback. The
+plan-selection refusal is gone, the location refusal remains: it is decided by
+the request origin, not by the client.
 
 ### Why 1.6.4 needed a `runtime.text` base fix
 
