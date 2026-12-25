@@ -303,6 +303,49 @@ surviving branch, so the patch survives a rebuild with different addresses.
 
 ---
 
+## What changed in antigravity-cli 1.6.x: unified login
+
+Since 1.5.31 Google added a *unified* Google sign-in path (`unified_oauth.go`),
+and it is the default (`AGY_UNIFIED_LOGIN=1`; the variable also accepts
+`on`/`true` and `0`/`gcp`/`consumer` for the old path). The unified path
+activates on a **fresh login**, not on a token refresh, so an old session may
+keep working while the next `agy login` lands in the new flow:
+
+* `auth.RunCLILogin` → `unifiedGoogleSignIn` → `(*AuthClient).LoginUnified`
+* `authclient.DiscoverUnifiedPlans` / `discoverUnifiedPlanDecision` asks the
+  server for plans. The server may answer with a `refusal` field — for example
+  `Your current account is not eligible for Antigravity, because it is not
+  currently available in your location.` The string is not in the binary: it
+  is a server-side region/account check and cannot be patched away.
+* `unifiedLoginFlow.usesLoginPlanSelection` (returns `true`) asks the user to
+  pick a plan; `ValidateConsumerPlan` and `checkFreeTierEligibility` validate it.
+* The `AGY_UNIFIED_LOGIN` gate is inlined at ~48 call sites in 39 functions, so
+  patching the `unifiedLoginEnabled` function alone changes nothing.
+
+The old client-side gates (`PersonalAuthValidator.Validate`,
+`handleAuthResult.func1`) are still in 1.6.4 and are still patched by this
+patcher. The new unified path has not been patched yet: its refusal arrives from
+the server and is outside the scope of a binary patch.
+
+### Why 1.6.4 needed a `runtime.text` base fix
+
+Go `pclntab` `entryoff` values are relative to `runtime.text`, not to the start
+of the `.text` section. In 1.6.4 `firstmoduledata.text` = `Va(.text) + 0x80`:
+the first 0x80 bytes of `.text` are not Go code, so `body()` computed from the
+start of `.text` missed every symbol by 0x80. The patcher now reads the base
+from `firstmoduledata`:
+
+* PIE ELF — `R_*_RELATIVE` relocations in `.rela.dyn` (`+0x00` pcHeader,
+  `+0x08` funcname, `+0x68` pcln, `+0xb0` text);
+* non-PIE ELF / PE / Mach-O — the same fields stored directly in data sections;
+* nothing found — fall back to the start of `.text`, as before.
+
+Verified on 1.6.4 (`base = 0xa222080`) and 1.5.22 (`base = 0x7839080`); the
+symbol search for both old sites still works on both binaries, and the test
+suite is now 100 tests.
+
+---
+
 ## Rollback
 
 The patch keeps a file named `agy.agpatch.json` next to the binary with the
@@ -447,6 +490,12 @@ Signatures cross-checked on the official **1.5.18** and **1.5.22** builds
 
 The patch → rollback cycle was verified with a byte-for-byte sha256 match on all
 eight builds of both versions.
+
+`1.6.4` (`linux_amd64`, the build installed on this machine) was checked
+separately: the `runtime.text` base resolved to `0xa222080` (`foff + 0x80`),
+both old sites (`x64_s1`, `x64_s2`) were found by symbol name, and the patcher
+reported them as already patched. Other architectures of 1.6.4 have not been
+checked.
 
 The macOS branch is a known gap: the `codesign --force --sign -` re-signing and
 the launchd units are written but have not been exercised on real Apple hardware

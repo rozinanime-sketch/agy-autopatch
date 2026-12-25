@@ -786,6 +786,224 @@ def _macho_text(data):
     return None
 
 
+# ── раскладка контейнера для поиска runtime.text ───────────────────────────
+# В Go 1.20+ у старого и нового agy entryoff в functab отсчитываются от
+# runtime.text, а не от начала файла-.text. В 1.6.4 firstmoduledata.text
+# оказался равен Va(.text) + 0x80: первые 0x80 байт .text — не Go-код.
+# Базу берём из firstmoduledata: у PIE ELF она лежит в R_*_RELATIVE
+# релокациях (.rela.dyn), у не-PIE и PE/Mach-O — прямо в data-секциях.
+# Не нашли — возвращаем None и живём по-старому (от начала .text).
+
+def _foff_to_va(segs, foff):
+    for va, off, size in segs:
+        if off <= foff < off + size:
+            return va + (foff - off)
+    return None
+
+
+def _va_to_foff(segs, va):
+    for start, off, size in segs:
+        if start <= va < start + size:
+            return off + (va - start)
+    return None
+
+
+def _elf_section_data(data):
+    """[(va, foff, size)] секций ELF64 LE (NOBITS пропускаем)."""
+    if len(data) < 0x40 or data[:4] != b"\x7fELF":
+        return None
+    if data[4] != 2 or data[5] != 1:
+        return None
+    shoff = struct.unpack_from("<Q", data, 0x28)[0]
+    shentsize = struct.unpack_from("<H", data, 0x3A)[0]
+    shnum = struct.unpack_from("<H", data, 0x3C)[0]
+    if shoff == 0 or shnum == 0 or shentsize < 64:
+        return None
+    if shoff + shnum * shentsize > len(data):
+        return None
+    segs, rela, wdata = [], [], []
+    for k in range(shnum):
+        o = shoff + k * shentsize
+        stype, flags = struct.unpack_from("<II", data, o + 4)
+        addr, off, size = struct.unpack_from("<QQQ", data, o + 0x10)
+        if size == 0 or stype == 8:        # SHT_NOBITS — байтов в файле нет
+            continue
+        if off + size > len(data):
+            continue
+        if addr:
+            segs.append((addr, off, size))
+        if stype == 4 and size % 24 == 0:  # SHT_RELA, записи по 24 байта
+            rela.append((off, size))
+        if stype == 1 and (flags & 1):     # SHT_PROGBITS | SHF_WRITE
+            wdata.append((off, size))
+    return segs, rela, wdata
+
+
+def _elf_phdr_data(data):
+    """[(va, foff, size)] из PT_LOAD (для ELF без таблицы секций)."""
+    if len(data) < 0x40 or data[:4] != b"\x7fELF" or data[4] != 2 or data[5] != 1:
+        return None
+    phoff = struct.unpack_from("<Q", data, 0x20)[0]
+    phentsize = struct.unpack_from("<H", data, 0x36)[0]
+    phnum = struct.unpack_from("<H", data, 0x38)[0]
+    if phoff == 0 or phnum == 0 or phentsize < 56:
+        return None
+    if phoff + phnum * phentsize > len(data):
+        return None
+    segs = []
+    for k in range(phnum):
+        o = phoff + k * phentsize
+        if struct.unpack_from("<I", data, o)[0] == 1:  # PT_LOAD
+            off, va, _p, filesz = struct.unpack_from("<QQQQ", data, o + 8)
+            if filesz:
+                segs.append((va, off, filesz))
+    return segs or None
+
+
+def _pe_section_data(data):
+    """(segs, data) для PE: сегменты по секциям, data — не-exec секции."""
+    if len(data) < 0x40 or data[:2] != b"MZ":
+        return None
+    pe = struct.unpack_from("<I", data, 0x3C)[0]
+    if pe + 24 > len(data) or data[pe:pe + 4] != b"PE\0\0":
+        return None
+    nsec = struct.unpack_from("<H", data, pe + 6)[0]
+    optsz = struct.unpack_from("<H", data, pe + 20)[0]
+    opt = pe + 24
+    if opt + optsz > len(data) or optsz < 64:
+        return None
+    magic = struct.unpack_from("<H", data, opt)[0]
+    if magic == 0x20B:
+        base = struct.unpack_from("<Q", data, opt + 24)[0]
+    elif magic == 0x10B:
+        base = struct.unpack_from("<I", data, opt + 28)[0]
+    else:
+        return None
+    sec = opt + optsz
+    if sec + nsec * 40 > len(data):
+        return None
+    segs, dsec = [], []
+    for i in range(nsec):
+        o = sec + i * 40
+        vsize, vaddr, raw, rawptr = struct.unpack_from("<IIII", data, o + 8)
+        chars = struct.unpack_from("<I", data, o + 36)[0]
+        rawsize = raw
+        if rawsize == 0 or rawptr + rawsize > len(data):
+            continue
+        segs.append((base + vaddr, rawptr, rawsize))
+        if not (chars & 0x20000000):       # IMAGE_SCN_MEM_EXECUTE
+            dsec.append((rawptr, rawsize))
+    return segs, [], dsec
+
+
+def _macho_section_data(data):
+    """(segs, data) для Mach-O 64."""
+    if len(data) < 32 or data[:4] != b"\xcf\xfa\xed\xfe":
+        return None
+    ncmds = struct.unpack_from("<I", data, 16)[0]
+    if ncmds == 0 or ncmds > 4096:
+        return None
+    off = 32
+    segs, dsec = [], []
+    for _ in range(ncmds):
+        if off + 8 > len(data):
+            return None
+        cmd, size = struct.unpack_from("<II", data, off)
+        if size < 8 or off + size > len(data):
+            return None
+        if cmd == 0x19:                    # LC_SEGMENT_64
+            vmaddr, vmsize, fileoff, filesize = struct.unpack_from("<QQQQ", data, off + 24)
+            initprot = struct.unpack_from("<I", data, off + 60)[0]
+            if filesize:
+                segs.append((vmaddr, fileoff, filesize))
+                if initprot & 2:           # VM_PROT_WRITE
+                    dsec.append((fileoff, filesize))
+        off += size
+    return (segs, [], dsec) if segs else None
+
+
+def _container_layout(data):
+    """(segs, rela, data-области) для поиска firstmoduledata."""
+    if data[:4] == b"\x7fELF":
+        lay = _elf_section_data(data)
+        if lay is None:
+            ph = _elf_phdr_data(data)
+            return (ph, [], ph) if ph else None
+        return lay
+    if data[:2] == b"MZ":
+        return _pe_section_data(data)
+    if data[:4] == b"\xcf\xfa\xed\xfe":
+        return _macho_section_data(data)
+    return None
+
+
+def _text_base(data, pcln_foff, fn_off, pcln_off):
+    """Файловое смещение runtime.text (entryoff=0) или None.
+
+    Смотрим firstmoduledata: в PIE ELF его поля задаются R_*_RELATIVE
+    релокациями в .rela.dyn (+0x00 pcHeader, +0x08 funcname, +0x68 pcln,
+    +0xb0 text); в не-PIE и PE/Mach-O значения лежат прямо в data.
+    """
+    lay = _container_layout(data)
+    if not lay:
+        return None
+    segs, relas, datas = lay
+    pcln_va = _foff_to_va(segs, pcln_foff)
+    if pcln_va is None:
+        # ET_REL и неполные таблицы секций: адрес совпадает со смещением
+        pcln_va = pcln_foff
+    exp_fn = pcln_va + fn_off
+    exp_pcln = pcln_va + pcln_off
+    needle = struct.pack("<Q", pcln_va)
+    for off, size in datas:
+        end = off + size
+        pos = off
+        while True:
+            hit = data.find(needle, pos, end)
+            if hit < 0:
+                break
+            if hit + 192 <= end:
+                vals = struct.unpack_from("<24Q", data, hit)
+                if vals[1] == exp_fn and vals[13] == exp_pcln:
+                    base = _va_to_foff(segs, vals[22])
+                    if base is not None:
+                        return base
+            pos = hit + 8
+    for off, size in relas:
+        end = off + size
+        pos = off
+        while True:
+            hit = data.find(needle, pos, end)
+            if hit < 0:
+                break
+            pos = hit + 1
+            if (hit - off) % 24 != 16:     # поле r_addend
+                continue
+            ep = hit - 16
+            if ep + 24 > end:
+                continue
+            base_ro = struct.unpack_from("<Q", data, ep)[0]
+            fn_ok = False
+            text_va = None
+            for k in range(1, 24):
+                p2 = ep + k * 24
+                if p2 + 24 > end:
+                    break
+                ro2, _info2, add2 = struct.unpack_from("<QQq", data, p2)
+                delta = ro2 - base_ro
+                if delta == 8 and add2 == exp_fn:
+                    fn_ok = True
+                elif delta == 176:
+                    text_va = add2
+                elif delta > 184:
+                    break
+            if fn_ok and text_va is not None and text_va > 0:
+                base = _va_to_foff(segs, text_va)
+                if base is not None:
+                    return base
+    return None
+
+
 # сигнатура файла → разборщик секции с кодом
 _TEXT_PARSERS = (
     (b"\x7fELF", _elf_text),
@@ -813,12 +1031,16 @@ class GoSymbols:
         self.nfunc = 0
         self.functab = 0
         self.namebase = 0
+        self.foff = 0
+        self.text_size = 0
+        self.base = 0
         bounds = text_bounds(data)
         if not bounds:
             return
         # bounds = (файловое смещение .text, его VA, размер);
         # text_size нужен, чтобы найти конец тела ПОСЛЕДНЕЙ функции
         self.foff, self.text_size = bounds[0], bounds[2]
+        self.base = self.foff
         for match in PCLNTAB_MAGIC.finditer(data):
             m = match.start()
             try:
@@ -866,6 +1088,9 @@ class GoSymbols:
             self.nfunc = nfunc
             self.functab = functab
             self.namebase = m + fn_off
+            base = _text_base(data, m, fn_off, pc_off)
+            if base is not None and self.foff <= base < self.foff + max(self.text_size, 1):
+                self.base = base
             self.ok = True
             return
 
@@ -966,9 +1191,9 @@ class GoSymbols:
         # entryoff отсчитывается от начала .text, поэтому переводим обе
         # границы в файловые смещения сразу — иначе легко сложить смещение
         # с размером и получить правдоподобную, но неверную длину
-        begin = self.foff + self._entry(i)
+        begin = self.base + self._entry(i)
         if i + 1 < self.nfunc:
-            end = self.foff + self._entry(i + 1)
+            end = self.base + self._entry(i + 1)
         else:
             end = self.foff + self.text_size     # конец секции кода
         if end <= begin:

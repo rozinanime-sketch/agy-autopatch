@@ -1161,3 +1161,76 @@ class TestIdeAllMode(Tmp):
         self.assertEqual(attempts[0], 2)
         with open(target, "rb") as f:
             self.assertEqual(f.read(), b"new")
+
+
+# ══════════════════════════════════════════════════════════════════════════
+#  База runtime.text (firstmoduledata) — фикс сдвига -0x80
+# ══════════════════════════════════════════════════════════════════════════
+
+def _elf_add_rela(data, pcln_foff, fn_off, pcln_off, text_va, delta=0x80):
+    """Дописать в ELF64 SHT_RELA R_X86_64_RELATIVE на firstmoduledata.
+
+    Четыре релокации с r_offset 0x13000000 + {0,8,0x68,0xb0} имитируют
+    firstmoduledata: pcHeader, funcname, pcln и text (text_va+delta).
+    """
+    text_off, text_addr, _size = ap._elf_text(data)
+    e_shoff = struct.unpack_from("<Q", data, 0x28)[0]
+    e_shentsize = struct.unpack_from("<H", data, 0x3A)[0]
+    e_shnum = struct.unpack_from("<H", data, 0x3C)[0]
+    old_table = data[e_shoff:e_shoff + e_shnum * e_shentsize]
+    # релокации дописываем в конец файла, таблицу секций — вслед за ними
+    rela_off = len(data)
+    entries = [
+        (0x13000000, pcln_foff),
+        (0x13000008, pcln_foff + fn_off),
+        (0x13000068, pcln_foff + pcln_off),
+        (0x130000b0, text_va),
+    ]
+    rela_blob = b"".join(
+        struct.pack("<QQq", ro, 8, add) for ro, add in entries)
+    entry = bytearray(e_shentsize)
+    struct.pack_into("<I", entry, 0, 0)        # sh_name
+    struct.pack_into("<I", entry, 4, 4)        # SHT_RELA
+    struct.pack_into("<Q", entry, 0x10, 0x2000000)
+    struct.pack_into("<Q", entry, 0x18, rela_off)
+    struct.pack_into("<Q", entry, 0x20, len(rela_blob))
+    struct.pack_into("<Q", entry, 0x28, 8)
+    struct.pack_into("<I", entry, 0x30, 24)    # sh_entsize
+    new_table = old_table + entry
+    new_shoff = rela_off + len(rela_blob)
+    blob = bytearray(data) + rela_blob + new_table
+    struct.pack_into("<Q", blob, 0x28, new_shoff)
+    struct.pack_into("<H", blob, 0x3C, e_shnum + 1)
+    return bytes(blob)
+
+
+class TestTextBase(unittest.TestCase):
+
+    def test_synthetic_has_no_firstmoduledata(self):
+        s = ap.GoSymbols(synth.build_x64("elf"))
+        self.assertEqual(s.base, s.foff)
+
+    def test_elf_rela_sets_base_plus_80(self):
+        data = synth.build_x64("elf")
+        # pclntab лежит в хвосте файла; найдём его начало
+        m = ap.PCLNTAB_MAGIC.search(data)
+        self.assertIsNotNone(m)
+        fn_off = struct.unpack_from("<Q", data, m.start() + 32)[0]
+        pcln_off = struct.unpack_from("<Q", data, m.start() + 64)[0]
+        patched = _elf_add_rela(data, m.start(), fn_off, pcln_off, text_va=0x1000 + 0x80)
+        s = ap.GoSymbols(patched)
+        self.assertTrue(s.ok)
+        self.assertEqual(s.base, s.foff + 0x80)
+        # entryoff из functab теперь должен сдвигать поиск
+        st, sz = s.body(0)
+        self.assertEqual(st, s.foff + 0x80 + (synth.S1_SLOT * synth.FUNC_STRIDE))
+
+    def test_bad_base_relocation_ignored(self):
+        data = synth.build_x64("elf")
+        m = ap.PCLNTAB_MAGIC.search(data)
+        fn_off = struct.unpack_from("<Q", data, m.start() + 32)[0]
+        pcln_off = struct.unpack_from("<Q", data, m.start() + 64)[0]
+        # текст лежит в .text по VA 0x1000; адрес вне секции → база = foff
+        patched = _elf_add_rela(data, m.start(), fn_off, pcln_off, text_va=0xFFFF0000)
+        s = ap.GoSymbols(patched)
+        self.assertEqual(s.base, s.foff)
