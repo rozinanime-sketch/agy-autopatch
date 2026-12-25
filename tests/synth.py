@@ -57,6 +57,52 @@ ARM_A2_PATCHED = _h(
 
 
 # ══════════════════════════════════════════════════════════════════════════
+#  Площадки unified-входа (agy 1.6.x)
+# ══════════════════════════════════════════════════════════════════════════
+#
+# Этих функций в 1.5.22 ещё нет: новый вход с выбором плана появился в 1.6.
+# Байты сняты с agy 1.6.4 (linux_amd64) через pclntab и сверены дизассемблером:
+#
+#   u1 unifiedLoginFlow.usesLoginPlanSelection — mov eax,1; ret
+#   u2 (*unifiedLoginFlow).usesLoginPlanSelection — проверка nil и mov eax,1
+#   u3 checkFreeTierEligibility — lea r12,[rsp-0x98]; ...
+#   u4 ValidateConsumerPlan — call ProbeConsumerAccess; test rax,rax; je ok
+#   u5 (*Store).HasEligibilityBlock — test rax,rax; je; ...; setne al
+#   u6 (*Store).ShouldStartUnifiedPlanSelection — та же форма, другой пролог
+#
+# Все шесть — необязательные: в 1.5.x их нет, и это не ошибка поиска.
+
+UNIFIED = [
+    ("authclient.unifiedLoginFlow.usesLoginPlanSelection",
+     "b801000000 c3", "31c0 909090 c3"),
+    ("authclient.(*unifiedLoginFlow).usesLoginPlanSelection",
+     "b801000000 5d c3", "31c0 5d c3 909090"),
+    ("authclient.checkFreeTierEligibility",
+     "4c8da42468ffffff", "31c0c3 9090909090"),
+    ("authclient.ValidateConsumerPlan",
+     "4885c0 0f8486000000", "4885c0 e987000000 90"),
+    ("store.(*Store).HasEligibilityBlock",
+     "4885c0 741f", "31c0c3 9090"),
+    ("store.(*Store).ShouldStartUnifiedPlanSelection",
+     "4885c0 7434", "31c0c3 9090"),
+]
+
+UNIFIED_NAMES = [
+    b"google3/third_party/jetski/language_server/auth_client/authclient."
+    b"unifiedLoginFlow.usesLoginPlanSelection",
+    b"google3/third_party/jetski/language_server/auth_client/authclient."
+    b"(*unifiedLoginFlow).usesLoginPlanSelection",
+    b"google3/third_party/jetski/language_server/auth_client/authclient."
+    b"checkFreeTierEligibility",
+    b"google3/third_party/jetski/language_server/auth_client/authclient."
+    b"ValidateConsumerPlan",
+    b"google3/third_party/jetski/cli/store/store.(*Store).HasEligibilityBlock",
+    b"google3/third_party/jetski/cli/store/store."
+    b"(*Store).ShouldStartUnifiedPlanSelection",
+]
+
+
+# ══════════════════════════════════════════════════════════════════════════
 #  pclntab
 # ══════════════════════════════════════════════════════════════════════════
 
@@ -364,3 +410,33 @@ def build_arm(fmt="elf", stock=True, with_symbols=True, is64=True):
     if not with_symbols:
         return blob
     return blob + pclntab(_fill_names(ARM_NAMES), _entries(), min_lc=4)
+
+
+def text_unified(stock=True):
+    """.text как в agy 1.6.x: две старые площадки и шесть площадок unified."""
+    total = FUNC_STRIDE * PAD_TO
+    body = bytearray(b"\x90" * total)
+    pairs = [(X64_S1_STOCK if stock else X64_S1_PATCHED, S1_SLOT),
+             (X64_S2_STOCK if stock else X64_S2_PATCHED, S2_SLOT)]
+    for slot, (_, raw, patched) in enumerate(UNIFIED, start=2):
+        pairs.append((_h(raw if stock else patched), slot))
+    for sig, slot in pairs:
+        at = slot * FUNC_STRIDE + SITE_AT
+        body[at:at + len(sig)] = sig
+    return bytes(body)
+
+
+def build_unified(fmt="elf", stock=True, with_symbols=True):
+    """Бинарник agy 1.6.x: старые площадки плюс шесть площадок unified-входа."""
+    text = text_unified(stock)
+    if fmt == "elf":
+        blob = elf(text)
+    elif fmt == "pe":
+        blob = pe(text)
+    elif fmt == "macho":
+        blob = macho(text, is64=True, cputype=0x01000007)
+    else:
+        raise ValueError(fmt)
+    if not with_symbols:
+        return blob
+    return blob + pclntab(_fill_names(X64_NAMES + UNIFIED_NAMES), _entries())

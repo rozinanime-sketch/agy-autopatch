@@ -544,6 +544,128 @@ class TestSidecar(Tmp):
 #  Конкурентный доступ
 # ══════════════════════════════════════════════════════════════════════════
 
+
+class TestUnifiedSites(Tmp):
+    """Площадки unified-входа (agy 1.6.x): найдены, патчатся, откатываются.
+
+    Шесть площадок появились в 1.6 вместе с выбором плана. Они помечены
+    optional: в 1.5.x этих функций нет, и старый бинарник обязан патчиться
+    как раньше, без «сигнатура не найдена».
+    """
+
+    UNIFIED_IDS = ["x64_u1", "x64_u2", "x64_u3",
+                   "x64_u4", "x64_u5", "x64_u6"]
+
+    def test_all_unified_sites_found_by_symbol(self):
+        data = synth.build_unified("elf")
+        found = ap.scan(data, "x64", ap.GoSymbols(data))
+        ids = [f.site.id for f in found]
+        self.assertEqual(ids, ["x64_s1", "x64_s2"] + self.UNIFIED_IDS)
+        for f in found:
+            self.assertEqual(len(f.stock), 1, f.site.id)
+            self.assertEqual(len(f.patched), 0, f.site.id)
+
+    def test_unified_sites_found_without_symbols(self):
+        # Без pclntab остаются только длинные сигнатуры. У этих площадок их
+        # нет (они ищутся лишь по именам функций), поэтому в режиме «по
+        # шаблону» они не находятся — и не должны считаться ошибкой.
+        data = synth.build_unified("elf", with_symbols=False)
+        syms = ap.GoSymbols(data)
+        self.assertFalse(syms.ok)
+        ids = [f.site.id for f in ap.scan(data, "x64", syms)]
+        self.assertEqual(ids, ["x64_s1", "x64_s2"])
+
+    def test_optional_sites_absent_in_old_version(self):
+        # 1.5.x: старые площадки на месте, unified-функций нет. scan() обязан
+        # вернуть ровно две записи, иначе _run объявит «площадки не найдены»
+        # и откажется патчить рабочий старый бинарник.
+        data = synth.build_x64("elf")
+        ids = [f.site.id for f in ap.scan(data, "x64", ap.GoSymbols(data))]
+        self.assertEqual(ids, ["x64_s1", "x64_s2"])
+
+    def test_required_site_missing_is_still_reported(self):
+        # Необязательность не должна протечь на обязательные площадки:
+        # сломанная s2 по-прежнему означает «не найдена», а не «нет версии».
+        data = bytearray(synth.build_x64("elf"))
+        idx = data.find(synth.X64_S2_STOCK)
+        data[idx + synth.X64_S2_INNER] ^= 0xFF
+        found = ap.scan(bytes(data), "x64", ap.GoSymbols(bytes(data)))
+        s2 = [f for f in found if f.site.id == "x64_s2"][0]
+        self.assertEqual(s2.total, 0)
+        self.assertFalse(s2.site.optional)
+
+    def test_roundtrip_elf(self):
+        self._roundtrip(synth.build_unified("elf"))
+
+    def test_roundtrip_pe(self):
+        self._roundtrip(synth.build_unified("pe"))
+
+    def test_roundtrip_macho(self):
+        self._roundtrip(synth.build_unified("macho"))
+
+    def _roundtrip(self, data):
+        path = self.write("agy", data)
+        before = hashlib.sha256(data).hexdigest()
+        found = ap.scan(data, "x64", ap.GoSymbols(data))
+        self.assertEqual(ap.apply_patch(path, data, "x64", found, quiet, False), 0)
+        patched = rb(path)
+        self.assertNotEqual(hashlib.sha256(patched).hexdigest(), before)
+
+        # каждая площадка должна реально измениться и опознаться как патченная
+        found2 = ap.scan(patched, "x64", ap.GoSymbols(patched))
+        for f in found2:
+            self.assertEqual(len(f.patched), 1, f.site.id)
+            self.assertEqual(len(f.stock), 0, f.site.id)
+
+        self.assertEqual(ap.undo_patch(path, patched, "x64", found2, quiet), 0)
+        self.assertEqual(hashlib.sha256(rb(path)).hexdigest(), before,
+                         "откат обязан вернуть файл байт в байт")
+
+    def test_patch_bytes_match_design(self):
+        # Патч обязан быть именно тем, что задумано: иначе «работает» может
+        # означать случайные байты, которые просто не ломают разбор.
+        data = synth.build_unified("elf")
+        path = self.write("agy", data)
+        found = ap.scan(data, "x64", ap.GoSymbols(data))
+        ap.apply_patch(path, data, "x64", found, quiet, False)
+        patched = rb(path)
+        for f in found:
+            off = f.offset
+            self.assertEqual(patched[off:off + f.site.length],
+                             f.site.patch(data, off), f.site.id)
+
+    def test_restore_is_computed_when_sidecar_missing(self):
+        # Откат без sidecar идёт вычислением: restore() каждой площадки
+        # обязан вернуть ровно исходные байты.
+        data = synth.build_unified("elf")
+        for f in ap.scan(data, "x64", ap.GoSymbols(data)):
+            off = f.offset
+            patched = f.site.patch(data, off)
+            restored = f.site.restore(data[:off] + patched, off)
+            self.assertEqual(restored, data[off:off + len(patched)], f.site.id)
+
+
+class TestUnifiedSitesOnRealBytes(unittest.TestCase):
+    """Сверка сигнатур с байтами реального agy 1.6.4.
+
+    Здесь нет самого бинарника (272 МБ), поэтому проверяется то, что можно:
+    строки площадок из synth совпадают с тем, что записано в
+    `agpatch.py`, а сами образцы различимы между собой. Если кто-то поправит
+    байты в одном месте и забудет в другом — тест это поймает.
+    """
+
+    def test_synth_bytes_match_site_patterns(self):
+        sites = {s.id: s for s in ap.SITES["x64"] if s.optional}
+        self.assertEqual(sorted(sites), sorted(
+            ["x64_u1", "x64_u2", "x64_u3", "x64_u4", "x64_u5", "x64_u6"]))
+        for sid, site in sites.items():
+            raw = synth.UNIFIED[int(sid[-1]) - 1][1]
+            self.assertIsNotNone(site.inner.search(synth._h(raw)),
+                                 f"{sid}: стоковая сигнатура не совпала")
+            patched = site.patch(synth._h(raw), 0)
+            self.assertEqual(len(patched), site.length, sid)
+
+
 class TestOldPython(unittest.TestCase):
     """Патчер обещает Python 3.6+: проверяем, что нет API новее.
 

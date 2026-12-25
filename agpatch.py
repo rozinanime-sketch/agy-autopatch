@@ -71,6 +71,8 @@ class Site:
     at = 0             # смещение самой площадки внутри сигнатуры
     inner = None       # короткая сигнатура внутри тела функции
     inner_patched = None
+    optional = False   # площадка есть только в новых версиях agy
+    prefix = 0         # с какого байта тела начинается inner (0 — с начала)
 
     def locate(self, data, syms):
         """(смещения стоковых, смещения пропатченных, каким способом искали).
@@ -88,10 +90,11 @@ class Site:
                 if size <= 0:
                     continue
                 seg = data[start:start + size]
-                stock += [start + m.start() for m in self.inner.finditer(seg)]
-                patched += [start + m.start()
-                            for m in self.inner_patched.finditer(seg)]
-        if not stock and not patched:
+                stock += [start + self.prefix + m.start()
+                          for m in self.inner.finditer(seg[self.prefix:])]
+                patched += [start + self.prefix + m.start()
+                            for m in self.inner_patched.finditer(seg[self.prefix:])]
+        if not stock and not patched and self.stock is not None:
             stock = [m.start() + self.at for m in self.stock.finditer(data)]
             patched = [m.start() + self.at for m in self.patched.finditer(data)]
             mode = "по шаблону"
@@ -245,8 +248,125 @@ class ArmEligibility(Site):
         return (0x39402000 | w).to_bytes(4, "little")
 
 
+class X64UnifiedLoginFlag(Site):
+    """unifiedLoginFlow.usesLoginPlanSelection — константа true."""
+
+    id = "x64_u1"
+    desc = "usesLoginPlanSelection (true)"
+    length = 5
+    optional = True
+    family = re.compile(r"authclient\.unifiedLoginFlow\.usesLoginPlanSelection$")
+    inner = re.compile(rb"\xb8\x01\x00\x00\x00\xc3")
+    inner_patched = re.compile(rb"\x31\xc0\x90\x90\x90\xc3")
+
+    def patch(self, data, off):
+        return b"\x31\xc0\x90\x90\x90"          # xor eax,eax; nop; nop; nop
+
+    def restore(self, data, off):
+        return b"\xb8\x01\x00\x00\x00"          # mov eax,1
+
+
+class X64UnifiedLoginMethod(Site):
+    """(*unifiedLoginFlow).usesLoginPlanSelection — возвращает true."""
+
+    id = "x64_u2"
+    desc = "usesLoginPlanSelection (method)"
+    length = 7
+    optional = True
+    family = re.compile(
+        r"authclient\.\(\*unifiedLoginFlow\)\.usesLoginPlanSelection$")
+    inner = re.compile(rb"\xb8\x01\x00\x00\x00\x5d\xc3")
+    inner_patched = re.compile(rb"\x31\xc0\x5d\xc3\x90\x90\x90")
+
+    def patch(self, data, off):
+        return b"\x31\xc0\x5d\xc3\x90\x90\x90"  # xor eax,eax; pop rbp; ret; nop3
+
+    def restore(self, data, off):
+        return b"\xb8\x01\x00\x00\x00\x5d\xc3"  # mov eax,1; pop rbp; ret
+
+
+class X64CheckFreeTier(Site):
+    """checkFreeTierEligibility — отдаёт ошибку про free-tier."""
+
+    id = "x64_u3"
+    desc = "checkFreeTierEligibility"
+    length = 8
+    optional = True
+    family = re.compile(r"authclient\.checkFreeTierEligibility$")
+    inner = re.compile(rb"\x4c\x8d\xa4\x24\x68\xff\xff\xff")
+    inner_patched = re.compile(rb"\x31\xc0\xc3\x90\x90\x90\x90\x90")
+
+    def patch(self, data, off):
+        return b"\x31\xc0\xc3\x90\x90\x90\x90\x90"  # xor eax,eax; ret; nop5
+
+    def restore(self, data, off):
+        return b"\x4c\x8d\xa4\x24\x68\xff\xff\xff"  # lea r12,[rsp-0x98]
+
+
+class X64ValidateConsumerPlan(Site):
+    """ValidateConsumerPlan — ошибка ProbeConsumerAccess обходится как успех."""
+
+    id = "x64_u4"
+    desc = "ValidateConsumerPlan (probe)"
+    length = 9
+    optional = True
+    family = re.compile(r"authclient\.ValidateConsumerPlan$")
+    prefix = 5
+    inner = re.compile(rb"\x48\x85\xc0\x0f\x84\x86\x00\x00\x00")
+    inner_patched = re.compile(rb"\x48\x85\xc0\xe9\x87\x00\x00\x00\x90")
+
+    def patch(self, data, off):
+        disp = int.from_bytes(data[off + 5:off + 9], "little", signed=True)
+        return (b"\x48\x85\xc0\xe9" + (disp + 1).to_bytes(4, "little")
+                + b"\x90")                      # je -> jmp на успех
+
+    def restore(self, data, off):
+        rel = int.from_bytes(data[off + 4:off + 8], "little", signed=True)
+        return b"\x48\x85\xc0\x0f\x84" + (rel - 1).to_bytes(4, "little")
+
+
+class X64HasEligibilityBlock(Site):
+    """store.(*Store).HasEligibilityBlock — всегда false."""
+
+    id = "x64_u5"
+    desc = "HasEligibilityBlock (false)"
+    length = 5
+    optional = True
+    family = re.compile(r"store\.\(\*Store\)\.HasEligibilityBlock$")
+    inner = re.compile(rb"\x48\x85\xc0\x74\x1f")
+    inner_patched = re.compile(rb"\x31\xc0\xc3\x90\x90")
+
+    def patch(self, data, off):
+        return b"\x31\xc0\xc3\x90\x90"
+
+    def restore(self, data, off):
+        return b"\x48\x85\xc0\x74\x1f"
+
+
+class X64ShouldStartUnifiedPlanSelection(Site):
+    """store.(*Store).ShouldStartUnifiedPlanSelection — всегда false."""
+
+    id = "x64_u6"
+    desc = "ShouldStartUnifiedPlanSelection"
+    length = 5
+    optional = True
+    family = re.compile(
+        r"store\.\(\*Store\)\.ShouldStartUnifiedPlanSelection$")
+    inner = re.compile(rb"\x48\x85\xc0\x74\x34")
+    inner_patched = re.compile(rb"\x31\xc0\xc3\x90\x90")
+
+    def patch(self, data, off):
+        return b"\x31\xc0\xc3\x90\x90"
+
+    def restore(self, data, off):
+        return b"\x48\x85\xc0\x74\x34"
+
+
 SITES = {
-    "x64": [X64HasValidAuth(), X64Eligibility()],
+    "x64": [X64HasValidAuth(), X64Eligibility(), X64UnifiedLoginFlag(),
+            X64UnifiedLoginMethod(), X64CheckFreeTier(),
+            X64ValidateConsumerPlan(), X64HasEligibilityBlock(),
+            X64ShouldStartUnifiedPlanSelection()],
     "arm64": [ArmHasValidAuth(), ArmEligibility()],
 }
 
@@ -1510,7 +1630,15 @@ def ls_autodetect(preferred=None):
 
 def scan(data, arch, syms):
     """[Found] — по одной записи на площадку этой архитектуры."""
-    return [Found(site, *site.locate(data, syms)) for site in SITES[arch]]
+    out = []
+    for site in SITES[arch]:
+        found = Found(site, *site.locate(data, syms))
+        # Необязательные площадки (unified-вход) есть только в новых версиях.
+        # Отсутствие в старой версии — норма, а не «сигнатура не найдена».
+        if site.optional and found.total == 0:
+            continue
+        out.append(found)
+    return out
 
 
 def _sync_version_json(path, data_bytes, say):
