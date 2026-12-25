@@ -55,20 +55,72 @@ function runAgpatch(args) {
   });
 }
 
+function applyStatusBarState(broken, unpatched, tooltip) {
+  if (broken) {
+    statusBar.text = "$(error) agpatch: signature mismatch";
+    statusBar.backgroundColor = new vscode.ThemeColor("statusBarItem.errorBackground");
+  } else if (unpatched) {
+    statusBar.text = "$(shield) agpatch: needs patch";
+    statusBar.backgroundColor = new vscode.ThemeColor("statusBarItem.warningBackground");
+  } else {
+    statusBar.text = "$(check) agpatch: patched";
+    statusBar.backgroundColor = undefined;
+  }
+  statusBar.tooltip = tooltip;
+}
+
 async function refreshStatus() {
-  const res = await runAgpatch(["--all", "--status"]);
+  let res = await runAgpatch(["--all", "--status", "--json"]);
+  let parsed = null;
+  if (res.code === 0 && res.stdout.trim().startsWith("[")) {
+    try {
+      parsed = JSON.parse(res.stdout);
+    } catch (_err) {
+      parsed = null;
+    }
+  }
+
+  if (Array.isArray(parsed)) {
+    if (parsed.length === 0) {
+      statusBar.text = "$(warning) agpatch: no targets";
+      statusBar.backgroundColor = new vscode.ThemeColor("statusBarItem.warningBackground");
+      statusBar.tooltip = "No Antigravity CLI, IDE, or language_server found.";
+      return;
+    }
+    const states = parsed.map((e) => e.state);
+    const hasBroken = states.some((s) => s === "unknown" || s === "ambiguous");
+    const hasUnpatched = states.some((s) => s === "stock" || s === "partial");
+    const tooltip = parsed
+      .map((e) => {
+        const watch =
+          e.watched === false ? " [not watched]" : e.watched === true ? " [auto]" : "";
+        return `${e.kind}: ${e.state}${watch} — ${e.path}`;
+      })
+      .join("\n");
+    applyStatusBarState(hasBroken, hasUnpatched, tooltip);
+    return;
+  }
+
+  // Fallback for older agpatch binaries without --json
+  res = await runAgpatch(["--all", "--status"]);
   const text = (res.stdout || res.stderr).trim();
   if (res.code !== 0 || !text) {
     statusBar.text = "$(warning) agpatch: not found";
+    statusBar.backgroundColor = new vscode.ThemeColor("statusBarItem.warningBackground");
     statusBar.tooltip = text || "Install agpatch or set agpatch.executablePath";
     return;
   }
   const lines = text.split(/\r?\n/).filter(Boolean);
-  const unpatched = lines.some(
-    (l) => l.includes("НЕ пропатчен") || l.includes("не найдена") || l.includes("stock")
+  const broken = lines.some(
+    (l) => l.includes("не найдена") || l.includes("смешанное состояние")
   );
-  statusBar.text = unpatched ? "$(shield) agpatch: needs patch" : "$(check) agpatch: patched";
-  statusBar.tooltip = lines.join("\n");
+  const unpatched = lines.some(
+    (l) =>
+      l.includes("НЕ пропатчен") ||
+      l.includes("патч частичный") ||
+      l.includes("stock")
+  );
+  applyStatusBarState(broken, unpatched, lines.join("\n"));
 }
 
 async function runWithOutput(args, title) {

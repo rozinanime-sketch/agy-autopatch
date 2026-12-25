@@ -47,6 +47,7 @@ import subprocess
 import sys
 import time
 
+VERSION = "1.1.0"
 SIDECAR_SUFFIX = ".agpatch.json"
 
 
@@ -424,7 +425,7 @@ IDE_SIDECAR_SUFFIX = ".agpatch.ide.json"
 
 IDE_STOCK = re.compile(
     rb"(resetIsTierGCPTos\(\),)this\.[A-Za-z_$0-9]+\.isGoogleInternal")
-IDE_PATCHED = re.compile(rb"resetIsTierGCPTos\(\),true")
+IDE_PATCHED = re.compile(rb"resetIsTierGCPTos\(\),true\b")
 
 # Куда движок VS Code складывает скомпилированный байткод. Без очистки IDE
 # возьмёт старый кэш и выполнит непропатченный код, хотя файл уже изменён.
@@ -443,7 +444,8 @@ def ide_cache_dirs():
                               "Antigravity IDE")]
     else:
         cfg = os.environ.get("XDG_CONFIG_HOME") or os.path.join(home, ".config")
-        bases = [os.path.join(cfg, "Antigravity IDE")]
+        bases = [os.path.join(cfg, "Antigravity IDE"),
+                 os.path.join(cfg, "antigravity")]
     dirs = []
     for base in bases:
         for parts in IDE_CACHE_SUBDIRS:
@@ -674,7 +676,8 @@ def ide_status_line(path, data):
               "ambiguous": "IDE: смешанное состояние",
               "unknown": "IDE: сигнатура не найдена (новая версия?)"}
     size = len(data) / (1024.0 * 1024.0)
-    return f"{labels[ide_state(data)]}: {path} ({size:.0f} МБ)"
+    tail = _autostart_tail(path, managed_default=False)
+    return f"{labels[ide_state(data)]}: {path} ({size:.0f} МБ){tail}"
 
 
 # ══════════════════════════════════════════════════════════════════════════
@@ -2016,54 +2019,182 @@ def notify(summary, body):
     print(f"ВНИМАНИЕ: {summary}. {body}", file=sys.stderr)
 
 
-def status_line(path, data, arch, found, syms):
-    """Одна строка для человека: что с патчем и включён ли автопатч."""
+_CACHE = {}
+
+
+def _reset_caches():
+    _CACHE.clear()
+
+
+def _autostart_watched_paths():
+    """Множество realpath, за которыми реально следит автопатч (или None)."""
+    if "watched" in _CACHE:
+        return _CACHE["watched"]
+    home = os.path.expanduser("~")
+    watched = None
+    try:
+        if sys.platform.startswith("linux"):
+            unit = os.path.join(home, ".config", "systemd", "user", "agpatch.path")
+            if os.path.isfile(unit):
+                watched = set()
+                with open(unit, "r", encoding="utf-8", errors="replace") as f:
+                    for line in f:
+                        line = line.strip()
+                        for key in ("PathChanged=", "PathModified="):
+                            if line.startswith(key):
+                                val = line[len(key):].strip()
+                                if val:
+                                    watched.add(os.path.realpath(val))
+        elif sys.platform == "darwin":
+            plist = os.path.join(home, "Library", "LaunchAgents",
+                                 "io.github.agpatch.plist")
+            if os.path.isfile(plist):
+                with open(plist, "r", encoding="utf-8", errors="replace") as f:
+                    text = f.read()
+                m = re.search(r"<key>WatchPaths</key>\s*<array>(.*?)</array>",
+                              text, re.S)
+                if m:
+                    watched = {os.path.realpath(p.strip())
+                               for p in re.findall(r"<string>(.*?)</string>",
+                                                   m.group(1))
+                               if p.strip()}
+    except OSError:
+        watched = None
+    _CACHE["watched"] = watched
+    return watched
+
+
+def _path_is_watched(path):
+    """True/False если юнит слежения разобран, иначе None."""
+    watched = _autostart_watched_paths()
+    if watched is None:
+        return None
+    return os.path.realpath(path) in watched
+
+
+def _managed_paths():
+    if "managed" not in _CACHE:
+        try:
+            managed = {os.path.realpath(p) for p in autodetect_all()}
+        except SystemExit:
+            managed = set()
+        managed.update(os.path.realpath(p) for p in ls_autodetect())
+        _CACHE["managed"] = managed
+    return _CACHE["managed"]
+
+
+def _autostart_tail(path, managed_default=True):
+    state = autostart_state()
+    watched = _path_is_watched(path)
+    if watched is True:
+        return f" · автопатч {state}"
+    if watched is False:
+        if state.startswith("включён"):
+            return " · не в списке слежения (перезапустите install.sh)"
+        return ""
+    if managed_default and os.path.realpath(path) in _managed_paths():
+        return f" · автопатч {state}"
+    return ""
+
+
+def _binary_state_key(found):
     patched = [f for f in found if f.patched]
     stock = [f for f in found if f.stock]
     total = len(found)
     if any(f.total != 1 for f in found):
+        return "unknown"
+    if len(patched) == total:
+        return "patched"
+    if len(stock) == total:
+        return "stock"
+    return "partial"
+
+
+def status_line(path, data, arch, found, syms):
+    """Одна строка для человека: что с патчем и включён ли автопатч."""
+    patched = [f for f in found if f.patched]
+    total = len(found)
+    key = _binary_state_key(found)
+    if key == "unknown":
         # Сюда попадаем и после обновления agy, и на чужом файле. Это не
         # «частичный патч», а «сигнатура не совпала» — и это важно различать.
         state = "сигнатура не найдена (новая версия agy?)"
-    elif len(patched) == total:
+    elif key == "patched":
         state = "патч на месте"
-    elif len(stock) == total:
+    elif key == "stock":
         state = "НЕ пропатчен"
     else:
         state = f"патч частичный ({len(patched)} из {total})"
-    # Автозапуск настроен на конкретный путь (~/.local/bin/agy), поэтому для
-    # произвольного файла про него говорить нечего — иначе человек решит, что
-    # systemd патчит и этот бинарник.
-    try:
-        managed_set = {os.path.realpath(p) for p in autodetect_all()}
-    except SystemExit:
-        managed_set = set()
-    managed_set.update(os.path.realpath(p) for p in ls_autodetect())
-    managed = os.path.realpath(path) in managed_set
-    tail = f" · автопатч {autostart_state()}" if managed else ""
+    tail = _autostart_tail(path, managed_default=True)
     return (f"{state}: {path} ({arch}, {len(data) // 1024 // 1024} МБ){tail}")
+
+
+def _binary_json_entry(kind, path, data, arch, fmt, found, syms):
+    sites = []
+    for f in found:
+        sites.append({
+            "id": f.site.id,
+            "desc": f.site.desc,
+            "state": f.state,
+            "mode": f.mode,
+            "count": f.total,
+            "offset": f.offset,
+            "patched": bool(f.patched),
+            "stock": bool(f.stock),
+        })
+    return {
+        "kind": kind,
+        "path": path,
+        "format": fmt,
+        "arch": arch,
+        "size": len(data),
+        "sha256": sha256(data),
+        "state": _binary_state_key(found),
+        "pclntab_ok": bool(syms.ok),
+        "autostart": autostart_state(),
+        "watched": _path_is_watched(path),
+        "sites": sites,
+    }
+
+
+def _ide_json_entry(path, data):
+    return {
+        "kind": "ide",
+        "path": path,
+        "format": "js",
+        "arch": None,
+        "size": len(data),
+        "sha256": sha256(data),
+        "state": ide_state(data),
+        "autostart": autostart_state(),
+        "watched": _path_is_watched(path),
+    }
 
 
 def autostart_state():
     """Включён ли автозапуск, коротко: 'включён', 'выключен', 'macOS', ..."""
+    if "autostart" in _CACHE:
+        return _CACHE["autostart"]
+    result = "неизвестно"
     try:
         if sys.platform == "darwin":
             r = _spawn(["launchctl", "print", f"gui/{os.getuid()}/io.github.agpatch"],
                        text=True, timeout=5)
-            return "включён (launchd)" if r.returncode == 0 else "выключен"
-        if sys.platform.startswith("linux"):
+            result = "включён (launchd)" if r.returncode == 0 else "выключен"
+        elif sys.platform.startswith("linux"):
             units = []
             for u in ("agpatch.service", "agpatch.path"):
                 r = _spawn(["systemctl", "--user", "is-enabled", u],
                            text=True, timeout=5)
                 units.append(r.stdout.strip() == "enabled")
-            return "включён (systemd)" if any(units) else "выключен"
-        if os.name == "nt":
+            result = "включён (systemd)" if any(units) else "выключен"
+        elif os.name == "nt":
             r = _spawn(["schtasks", "/Query", "/TN", "agpatch"], text=True)
-            return "включён (schtasks)" if r.returncode == 0 else "выключен"
+            result = "включён (schtasks)" if r.returncode == 0 else "выключен"
     except (OSError, subprocess.SubprocessError):
         pass
-    return "неизвестно"
+    _CACHE["autostart"] = result
+    return result
 
 
 def announce_signature(path, say):
@@ -2133,8 +2264,12 @@ def main():
     ap.add_argument("--restore", action="store_true", help="снять патч")
     ap.add_argument("--quiet", action="store_true",
                     help="молчать, если патч уже на месте (для автопатча)")
+    ap.add_argument("--version", action="version",
+                    version=f"agpatch {VERSION}")
     ap.add_argument("--status", action="store_true",
                     help="одна строка: пропатчен ли бинарник и включён ли автопатч")
+    ap.add_argument("--json", action="store_true",
+                    help="машиночитаемый вывод JSON для --status и --check")
     ap.add_argument("--no-notify", action="store_true",
                     help="не показывать уведомление при неудаче")
     ap.add_argument("--print-path", action="store_true",
@@ -2235,6 +2370,9 @@ def _run_gui():
 
 
 def _dispatch(ap, args):
+    _reset_caches()
+    if args.json and not (args.status or args.check):
+        ap.error("--json поддерживается вместе с --status или --check")
 
     if args.print_path:
         # install.sh подставляет этот путь в юниты, чтобы они следили ровно
@@ -2264,20 +2402,27 @@ def _dispatch(ap, args):
     # --all обрабатывает все продукты и возвращает худший код: иначе
     # сломанный IDE/LS скрылся бы за успехом CLI. Позиционный путь при этом
     # запрещён: он бессмыслен, когда продуктов несколько.
+    json_out = [] if args.json else None
     if args.all:
         if args.path:
             ap.error("с --all путь не указывается: CLI, IDE и language_server "
                      "ищутся сами (для одного продукта используйте путь без --all)")
         rc = 0
         for one in (_run_cli_for, _run_ide_for, _run_ls_for):
-            rc = max(rc, one(args))
+            rc = max(rc, one(args, json_out=json_out))
+        if json_out is not None:
+            print(json.dumps(json_out, ensure_ascii=False, indent=2))
         return rc
 
     if args.ide:
-        return _run_ide_for(args)
-    if args.ls:
-        return _run_ls_for(args)
-    return _run_cli_for(args)
+        rc = _run_ide_for(args, json_out=json_out)
+    elif args.ls:
+        rc = _run_ls_for(args, json_out=json_out)
+    else:
+        rc = _run_cli_for(args, json_out=json_out)
+    if json_out is not None:
+        print(json.dumps(json_out, ensure_ascii=False, indent=2))
+    return rc
 
 
 def _cli_targets(args):
@@ -2297,7 +2442,7 @@ def _ls_targets(args):
     return [os.path.abspath(p) for p in ls_autodetect()]
 
 
-def _run_ls_for(args):
+def _run_ls_for(args, json_out=None):
     paths = _ls_targets(args)
     if not paths:
         msg = ("language_server не найден. Укажите путь вручную: "
@@ -2311,16 +2456,23 @@ def _run_ls_for(args):
         if not os.path.isfile(path):
             sys.exit(f"нет файла: {path}")
         if args.status or args.check:
-            one_rc = _run(path, args, optional_missing=True)
+            one_rc = _run(path, args, optional_missing=True,
+                          kind="language_server", json_out=json_out)
         else:
             with FileLock(path):
-                one_rc = _run(path, args, optional_missing=True)
+                one_rc = _run(path, args, optional_missing=True,
+                              kind="language_server", json_out=json_out)
         rc = max(rc, one_rc)
     return rc
 
 
-def _run_cli_for(args):
-    paths = _cli_targets(args)
+def _run_cli_for(args, json_out=None):
+    try:
+        paths = _cli_targets(args)
+    except SystemExit:
+        if args.all:
+            return 0
+        raise
     rc = 0
     for path in paths:
         if not os.path.isfile(path):
@@ -2329,15 +2481,15 @@ def _run_cli_for(args):
         # Блокировка берётся ДО чтения: иначе два процесса могут прочитать один
         # и тот же исходный файл, и второй запишет поверх первого
         if args.status or args.check:
-            one_rc = _run(path, args)          # только чтение — блокировка не нужна
+            one_rc = _run(path, args, kind="cli", json_out=json_out)
         else:
             with FileLock(path):
-                one_rc = _run(path, args)
+                one_rc = _run(path, args, kind="cli", json_out=json_out)
         rc = max(rc, one_rc)
     return rc
 
 
-def _run_ide_for(args):
+def _run_ide_for(args, json_out=None):
     path = _ide_target(args)
     if not path:
         msg = ("Antigravity IDE не найдена. Если она установлена нестандартно, "
@@ -2353,23 +2505,30 @@ def _run_ide_for(args):
         data = f.read()
     say = (lambda *x: None) if args.quiet else print
     if args.status:
-        print(ide_status_line(path, data))
+        if json_out is not None:
+            json_out.append(_ide_json_entry(path, data))
+        else:
+            print(ide_status_line(path, data))
         return 0
     if args.check:
-        say(f"файл:    {path}")
-        say(f"размер:  {len(data)} байт")
-        say(f"sha256:  {sha256(data)[:16]}…")
-        say(f"состояние: {ide_state(data)}")
-        return 0 if ide_state(data) == "patched" else 0
-    if args.restore:
-        return ide_restore(path, data, say)
+        state = ide_state(data)
+        if json_out is not None:
+            json_out.append(_ide_json_entry(path, data))
+        else:
+            say(f"файл:    {path}")
+            say(f"размер:  {len(data)} байт")
+            say(f"sha256:  {sha256(data)[:16]}…")
+            say(f"состояние: {state}")
+        return 0 if state in ("stock", "patched") else 1
     with FileLock(path):
         with open(path, "rb") as f:
             data = f.read()
+        if args.restore:
+            return ide_restore(path, data, say)
         return ide_apply(path, data, say)
 
 
-def _run(path, args, optional_missing=False):
+def _run(path, args, optional_missing=False, kind="cli", json_out=None):
     with open(path, "rb") as f:
         data = f.read()
 
@@ -2390,6 +2549,12 @@ def _run(path, args, optional_missing=False):
         active = matched if (matched and not ambiguous) else found
     else:
         active = found
+
+    if json_out is not None:
+        json_out.append(_binary_json_entry(kind, path, data, arch, fmt, active, syms))
+        if args.status:
+            return 0
+        return 1 if any(f.total != 1 for f in active) else 0
 
     # --status печатает ровно одну строку, поэтому отчёт не нужен
     if not args.status:

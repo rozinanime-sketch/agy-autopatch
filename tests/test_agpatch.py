@@ -1227,7 +1227,7 @@ class TestIdeAllMode(Tmp):
         import json
 
         agy = self.write("agy", synth.build_x64("elf"))
-        orig_bytes = open(agy, "rb").read()
+        orig_bytes = rb(agy)
         orig_sha512 = hashlib.sha512(orig_bytes).hexdigest()
         ver = os.path.join(self.dir, "agy.version.json")
         with open(ver, "w", encoding="utf-8") as f:
@@ -1239,7 +1239,7 @@ class TestIdeAllMode(Tmp):
             universal_newlines=True, encoding="utf-8", errors="replace",
             cwd=self.dir)
         self.assertEqual(r.returncode, 0, r.stderr)
-        patched_bytes = open(agy, "rb").read()
+        patched_bytes = rb(agy)
         with open(ver, "r", encoding="utf-8") as f:
             meta_patched = json.load(f)
         self.assertEqual(meta_patched["sha512"], hashlib.sha512(patched_bytes).hexdigest())
@@ -1356,3 +1356,76 @@ class TestTextBase(unittest.TestCase):
         patched = _elf_add_rela(data, m.start(), fn_off, pcln_off, text_va=0xFFFF0000)
         s = ap.GoSymbols(patched)
         self.assertEqual(s.base, s.foff)
+
+
+class TestModernImprovements(Tmp):
+
+    def _run(self, *args):
+        return subprocess.run(
+            [sys.executable, os.path.join(ROOT, "agpatch.py")] + list(args),
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            universal_newlines=True, encoding="utf-8", errors="replace")
+
+    def test_version_flag(self):
+        r = self._run("--version")
+        self.assertEqual(r.returncode, 0)
+        self.assertIn(ap.VERSION, r.stdout)
+
+    def test_ide_patched_regex_uses_word_boundary(self):
+        # resetIsTierGCPTos(),trueFlag не должно ложно считаться пропатченным
+        data = b"resetIsTierGCPTos(),trueFlag){}"
+        self.assertEqual(ap.ide_state(data), "unknown")
+        self.assertEqual(ap.ide_state(b"resetIsTierGCPTos(),true){}"), "patched")
+
+    def test_ide_check_returns_nonzero_for_unknown_and_ambiguous(self):
+        unk = self.write("main_unk.js", b"console.log(1);")
+        r = self._run("--ide", "--check", unk)
+        self.assertEqual(r.returncode, 1)
+
+        amb = self.write(
+            "main_amb.js",
+            b"resetIsTierGCPTos(),this._a.isGoogleInternal){}"
+            b"resetIsTierGCPTos(),true){}")
+        r = self._run("--ide", "--check", amb)
+        self.assertEqual(r.returncode, 1)
+
+    def test_json_status_and_check_for_cli_and_ide(self):
+        bin_path = self.write("agy", synth.build_x64("elf"))
+        r = self._run("--status", "--json", bin_path)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        data = json.loads(r.stdout)
+        self.assertEqual(len(data), 1)
+        self.assertEqual(data[0]["kind"], "cli")
+        self.assertEqual(data[0]["state"], "stock")
+        self.assertEqual(data[0]["arch"], "x64")
+        self.assertIn("sites", data[0])
+        self.assertGreater(len(data[0]["sites"]), 0)
+
+        ide_path = self.write("main.js", ide_main_js())
+        r2 = self._run("--ide", "--check", "--json", ide_path)
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        ide_data = json.loads(r2.stdout)
+        self.assertEqual(len(ide_data), 1)
+        self.assertEqual(ide_data[0]["kind"], "ide")
+        self.assertEqual(ide_data[0]["state"], "stock")
+        self.assertIn("watched", ide_data[0])
+
+    def test_json_requires_status_or_check(self):
+        bin_path = self.write("agy", synth.build_x64("elf"))
+        r = self._run("--json", bin_path)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("--json", r.stderr)
+
+    def test_all_succeeds_without_cli_when_no_targets(self):
+        home = os.path.join(self.dir, "empty_home")
+        os.makedirs(home)
+        env = dict(os.environ, HOME=home, USERPROFILE=home, PATH=self.dir)
+        r = subprocess.run(
+            [sys.executable, os.path.join(ROOT, "agpatch.py"), "--all", "--status", "--json"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            universal_newlines=True, encoding="utf-8", errors="replace",
+            env=env)
+        # Если в системе нет глобального agy (например, в /usr/bin), вывод [] и код 0
+        self.assertEqual(r.returncode, 0, r.stderr)
+        data = json.loads(r.stdout)
+        self.assertIsInstance(data, list)

@@ -132,7 +132,7 @@ case "$(uname -s)" in
         # он опрашивал файл каждые 10 минут, хотя изменение и так видно сразу.
         cat > "$SYSTEMD/agpatch.service" <<EOF
 [Unit]
-Description=Патч проверок региона в Antigravity CLI (agy)
+Description=Патч проверок региона в Antigravity (CLI, IDE, language_server)
 Documentation=file:$PATCHER
 
 [Service]
@@ -144,26 +144,21 @@ IOSchedulingClass=idle
 [Install]
 WantedBy=default.target
 EOF
-        AGY_WATCH=""
+        WATCH_LINES=""
         while IFS= read -r p; do
-            [ -n "$p" ] && AGY_WATCH="$AGY_WATCH
+            [ -n "$p" ] && WATCH_LINES="$WATCH_LINES
 PathChanged=$p
 PathModified=$p"
         done <<EOF
 $AGY_PATHS
 $LS_PATHS
+$IDE_PATH
 EOF
-        IDE_WATCH=""
-        if [ -n "$IDE_PATH" ]; then
-            IDE_WATCH="PathChanged=$IDE_PATH
-PathModified=$IDE_PATH"
-        fi
         cat > "$SYSTEMD/agpatch.path" <<EOF
 [Unit]
-Description=Следить за обновлением agy и Antigravity IDE
+Description=Следить за обновлением agy, Antigravity IDE и language_server
 
-[Path]$AGY_WATCH
-$IDE_WATCH
+[Path]$WATCH_LINES
 Unit=agpatch.service
 
 [Install]
