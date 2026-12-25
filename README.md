@@ -372,7 +372,7 @@ from `firstmoduledata`:
 
 Verified on 1.6.4 (`base = 0xa222080`) and 1.5.22 (`base = 0x7839080`); the
 symbol search for both old sites still works on both binaries, and the test
-suite is now 100 tests.
+suite is now 110 tests.
 
 ---
 

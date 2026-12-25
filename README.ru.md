@@ -319,9 +319,34 @@ ARM64 — `ldrb w2,[x0,#8] ; tbnz w2,#0,<good>` → `mov w2,#1 ; tbnz ...`.
   функциях, поэтому заглушить одну `unifiedLoginEnabled` недостаточно.
 
 Старые клиентские проверки (`PersonalAuthValidator.Validate`,
-`handleAuthResult.func1`) в 1.6.4 на месте и по-прежнему патчатся. Новый
-unified-путь пока не патчится: отказ приходит с сервера и лежит вне
-возможностей бинарного патча.
+`handleAuthResult.func1`) в 1.6.4 на месте и по-прежнему патчатся.
+
+### Площадки выбора плана (x64_u1..u6, agy 1.6+)
+
+Клиентская половина unified-пути теперь тоже патчится. Этих шести площадок
+нет в 1.5.x, поэтому они помечены `optional`: на 1.5.22 их отсутствие — не
+ошибка, и старый бинарник патчится ровно как раньше.
+
+| id | функция | что делает патч |
+|----|---------|-----------------|
+| `x64_u1` | `authclient.unifiedLoginFlow.usesLoginPlanSelection` | `mov eax,1` → `xor eax,eax` (false) |
+| `x64_u2` | `authclient.(*unifiedLoginFlow).usesLoginPlanSelection` | то же, сохраняя проверку nil |
+| `x64_u3` | `authclient.checkFreeTierEligibility` | `xor eax,eax; ret` (false) |
+| `x64_u4` | `authclient.ValidateConsumerPlan` | `je ok` → `jmp ok`: проба потребительского плана проходит всегда |
+| `x64_u5` | `store.(*Store).HasEligibilityBlock` | `xor eax,eax; ret` (блока нет) |
+| `x64_u6` | `store.(*Store).ShouldStartUnifiedPlanSelection` | `xor eax,eax; ret` (окно выбора плана не открывается) |
+
+`backend.(*ServerBackend).NeedsPlanSelection` читает поток через
+`authclient.(*AuthClient).UsesPlanSelection`, а тот зовёт метод из
+`x64_u1`/`x64_u2` — поэтому двух площадок достаточно, чтобы выключить всю
+проверку плана.
+
+Чего бинарный патч не достаёт — **серверного ответа**. Со всеми восемью
+площадками `agy -p` всё равно отвечает
+`FAILED_PRECONDITION (code 400): User location is not supported for the API
+use.`, и стоковый 1.6.4 отвечает точно так же; в логе —
+`aicode_scope.go: LOCATION_NOT_ELIGIBLE` и откат на CCPA. Отказ по выбору
+плана снят, отказ по локации остался: его решает адрес запроса, а не клиент.
 
 ### Зачем в 1.6.4 понадобился фикс базы `runtime.text`
 
@@ -338,7 +363,7 @@ unified-путь пока не патчится: отказ приходит с 
 
 Проверено на 1.6.4 (`base = 0xa222080`) и 1.5.22 (`base = 0x7839080`): поиск
 по символам обеих старых площадок работает на обоих бинарниках, в наборе —
-100 тестов.
+110 тестов.
 
 ---
 
