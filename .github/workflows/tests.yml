@@ -30,7 +30,8 @@ jobs:
           d = tempfile.mkdtemp(prefix="agpatch-macos-")
           try:
               bin_copy = os.path.join(d, "agy")
-              shutil.copy2("/usr/bin/true", bin_copy)
+              shutil.copyfile("/usr/bin/true", bin_copy)
+              os.chmod(bin_copy, 0o755)
               msg1 = ap.resign_macos(bin_copy)
               assert msg1 == "подписан ad-hoc и проверен", msg1
 
@@ -39,7 +40,9 @@ jobs:
               out = os.path.join(bundle, "Contents", "Resources", "app", "out")
               os.makedirs(mac)
               os.makedirs(out)
-              shutil.copy2("/usr/bin/true", os.path.join(mac, "Test"))
+              exe = os.path.join(mac, "Test")
+              shutil.copyfile("/usr/bin/true", exe)
+              os.chmod(exe, 0o755)
               main_js = os.path.join(out, "main.js")
               with open(main_js, "w", encoding="utf-8") as f:
                   f.write("console.log('ok');\n")
