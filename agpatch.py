@@ -2763,7 +2763,8 @@ def _run(path, args, optional_missing=False, kind="cli", json_out=None):
         return 0
 
     say = (lambda *x: None) if args.quiet else print
-    with _MappedFile(path) as data:
+    mf = _MappedFile(path)
+    with mf as data:
         try:
             arch, fmt = detect_arch(data)
         except ValueError as e:
@@ -2807,14 +2808,15 @@ def _run(path, args, optional_missing=False, kind="cli", json_out=None):
                 notify("agy не пропатчен после обновления", msg)
             return 1
 
-        close_cb = data.close if isinstance(data, mmap.mmap) else None
+        close_cb = mf.close if isinstance(data, mmap.mmap) else None
         if args.restore:
             return undo_patch(path, data, arch, active, say, close_cb=close_cb)
         rc = apply_patch(path, data, arch, active, say, args.check, close_cb=close_cb)
         # Если файл уже был пропатчен, но в старом sidecar ещё нет size/mtime_ns,
         # дописываем штамп после проверки sha256_after, чтобы следующие --quiet
         # срабатывали мгновенно.
-        if rc == 0 and not args.check and all(f.patched for f in active):
+        if (rc == 0 and not args.check and all(f.patched for f in active)
+                and mf._mm is not None):
             rec = read_sidecar(path)
             if rec and not rec.get("partial") and (
                     not isinstance(rec.get("size"), int)
