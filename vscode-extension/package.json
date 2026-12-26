@@ -2,7 +2,7 @@
   "name": "agy-autopatch",
   "displayName": "Antigravity Region Patch (agpatch)",
   "description": "Status bar and commands for agpatch: remove client-side region checks in Antigravity CLI, IDE, and language_server.",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "publisher": "rozinanime-sketch",
   "license": "MIT",
   "repository": {
