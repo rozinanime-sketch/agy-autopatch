@@ -1429,3 +1429,45 @@ class TestModernImprovements(Tmp):
         self.assertEqual(r.returncode, 0, r.stderr)
         data = json.loads(r.stdout)
         self.assertIsInstance(data, list)
+
+    def test_hash_file_matches_sha256(self):
+        payload = b"hello" * 10000
+        p = self.write("blob", payload)
+        self.assertEqual(ap.hash_file(p), ap.sha256(payload))
+        self.assertEqual(ap.hash_file(p, "sha512"),
+                         hashlib.sha512(payload).hexdigest())
+
+    def test_write_atomic_patched_replaces_exact_offsets(self):
+        p = self.write("bin", b"0123456789abcdef")
+        ap.write_atomic_patched(p, [(2, b"XX"), (10, b"YYYY")])
+        self.assertEqual(rb(p), b"01XX456789YYYYef")
+
+    def test_fast_skip_unchanged_after_quiet_patch(self):
+        agy = self.write("agy", synth.build_x64("elf"))
+        r = self._run("--quiet", agy)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(ap._fast_skip_unchanged(agy))
+        # Меняем содержимое (размер и/или mtime) — быстрый пропуск должен выключиться
+        with open(agy, "ab") as f:
+            f.write(b"\x00")
+        self.assertFalse(ap._fast_skip_unchanged(agy))
+
+    def test_mapped_file_handles_empty_file(self):
+        p = self.write("empty", b"")
+        with ap._MappedFile(p) as data:
+            self.assertEqual(data, b"")
+
+    def test_doctor_json_output(self):
+        home = os.path.join(self.dir, "empty_home")
+        os.makedirs(home)
+        env = dict(os.environ, HOME=home, USERPROFILE=home, PATH=self.dir)
+        r = subprocess.run(
+            [sys.executable, os.path.join(ROOT, "agpatch.py"), "--doctor", "--json"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            universal_newlines=True, encoding="utf-8", errors="replace",
+            env=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        info = json.loads(r.stdout)
+        self.assertEqual(info["version"], ap.VERSION)
+        self.assertIn("autostart", info)
+        self.assertIsInstance(info["targets"], list)

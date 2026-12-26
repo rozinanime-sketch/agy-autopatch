@@ -22,7 +22,24 @@ jobs:
       - name: Install PyInstaller
         run: python -m pip install --upgrade pip pyinstaller
       - name: Build agpatch.exe
-        run: pyinstaller --onefile --clean --name agpatch agpatch.py
+        run: >
+          pyinstaller --onefile --clean --name agpatch
+          --exclude-module unittest
+          --exclude-module pydoc
+          --exclude-module doctest
+          --exclude-module xmlrpc
+          --exclude-module ftplib
+          --exclude-module imaplib
+          --exclude-module poplib
+          --exclude-module smtplib
+          --exclude-module sqlite3
+          --exclude-module turtle
+          --exclude-module turtledemo
+          --exclude-module lib2to3
+          --exclude-module distutils
+          --exclude-module venv
+          --exclude-module ensurepip
+          agpatch.py
       - name: Smoke test agpatch.exe
         run: .\dist\agpatch.exe --help
       - uses: actions/upload-artifact@v4

@@ -39,6 +39,7 @@ import hashlib
 import io
 import itertools
 import json
+import mmap
 import os
 import re
 import shutil
@@ -47,7 +48,7 @@ import subprocess
 import sys
 import time
 
-VERSION = "1.1.1"
+VERSION = "1.2.0"
 SIDECAR_SUFFIX = ".agpatch.json"
 
 
@@ -95,7 +96,8 @@ class Site:
                           for m in self.inner.finditer(seg[self.prefix:])]
                 patched += [start + self.prefix + m.start()
                             for m in self.inner_patched.finditer(seg[self.prefix:])]
-        if not stock and not patched and self.stock is not None:
+        if (not stock and not patched and self.stock is not None
+                and not (self.optional and syms.ok)):
             stock = [m.start() + self.at for m in self.stock.finditer(data)]
             patched = [m.start() + self.at for m in self.patched.finditer(data)]
             mode = "по шаблону"
@@ -731,6 +733,9 @@ def _resolve(mach, table, kind, field, fmt):
     return arch, fmt
 
 
+_HASH_CHUNK = 4 * 1024 * 1024
+
+
 def sha256(data):
     """sha256 по уже прочитанным байтам.
 
@@ -738,6 +743,86 @@ def sha256(data):
     это лишние ~190 мс при каждом запуске, то есть четверть всего времени.
     """
     return hashlib.sha256(data).hexdigest()
+
+
+def hash_file(path, algo="sha256", chunk_size=_HASH_CHUNK):
+    """Потоковый хеш файла чанками (постоянная память ~4 МБ)."""
+    h = hashlib.new(algo)
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(chunk_size)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _file_stamp(path):
+    st = os.stat(path)
+    return st.st_size, getattr(st, "st_mtime_ns", int(st.st_mtime * 1000000000))
+
+
+def _fast_skip_unchanged(path):
+    """True, если sidecar подтверждает, что файл не менялся (size + mtime_ns)."""
+    rec = read_sidecar(path)
+    if not rec or rec.get("partial"):
+        return False
+    rec_size = rec.get("size")
+    rec_mtime = rec.get("mtime_ns")
+    if not isinstance(rec_size, int) or not isinstance(rec_mtime, int):
+        return False
+    if not rec.get("sha256_after"):
+        return False
+    try:
+        cur_size, cur_mtime = _file_stamp(path)
+    except OSError:
+        return False
+    return cur_size == rec_size and cur_mtime == rec_mtime
+
+
+class _MappedFile:
+    """Контекст чтения бинарника через mmap.ACCESS_READ (fallback для 0-байтных)."""
+
+    def __init__(self, path):
+        self.path = path
+        self._fh = None
+        self._mm = None
+
+    def __enter__(self):
+        self._fh = open(self.path, "rb")
+        try:
+            size = os.fstat(self._fh.fileno()).st_size
+            if size == 0:
+                return b""
+            self._mm = mmap.mmap(self._fh.fileno(), 0, access=mmap.ACCESS_READ)
+            try:
+                self._mm.madvise(mmap.MADV_SEQUENTIAL)
+            except (AttributeError, OSError, ValueError):
+                pass
+            return self._mm
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self):
+        if self._mm is not None:
+            try:
+                try:
+                    self._mm.madvise(mmap.MADV_DONTNEED)
+                except (AttributeError, OSError, ValueError):
+                    pass
+                self._mm.close()
+            finally:
+                self._mm = None
+        if self._fh is not None:
+            try:
+                self._fh.close()
+            finally:
+                self._fh = None
+
+    def __exit__(self, *exc):
+        self.close()
+        return False
 
 
 def text_bounds(data):
@@ -1164,8 +1249,26 @@ class GoSymbols:
         # text_size нужен, чтобы найти конец тела ПОСЛЕДНЕЙ функции
         self.foff, self.text_size = bounds[0], bounds[2]
         self.base = self.foff
-        for match in PCLNTAB_MAGIC.finditer(data):
-            m = match.start()
+        # pclntab никогда не лежит внутри исполняемого кода (.text): пропуск
+        # диапазона [foff, foff + text_size) экономит чтение ~100 МБ страниц.
+        # Поиск префикса через bytes/mmap.find() идёт в C (memmem) быстрее regex.
+        pcln_prefix = b"\xf1\xff\xff\xff\x00\x00"
+        ranges = ((0, self.foff), (self.foff + self.text_size, len(data)))
+
+        def _matches():
+            for r0, r1 in ranges:
+                if r1 <= r0:
+                    continue
+                pos = r0
+                while True:
+                    hit = data.find(pcln_prefix, pos, r1)
+                    if hit < 0:
+                        break
+                    pos = hit + 1
+                    if hit + 8 <= len(data) and data[hit + 6] in (1, 2, 4) and data[hit + 7] == 8:
+                        yield hit
+
+        for m in _matches():
             try:
                 nfunc = struct.unpack_from("<Q", data, m + 8)[0]
                 fn_off = struct.unpack_from("<Q", data, m + 32)[0]
@@ -1671,6 +1774,72 @@ def _sync_version_json(path, data_bytes, say):
         pass
 
 
+def write_atomic_patched(path, patches, close_cb=None):
+    """Копирует path во временный файл чанками, точечно пишет patches и подменяет."""
+    tmp = _temp_beside(path)
+    try:
+        with open(path, "rb") as src, open(tmp, "wb") as dst:
+            shutil.copyfileobj(src, dst, _HASH_CHUNK)
+            for off, new_bytes in patches:
+                dst.seek(off)
+                dst.write(new_bytes)
+            dst.flush()
+            os.fsync(dst.fileno())
+        shutil.copystat(path, tmp)
+        if close_cb is not None:
+            close_cb()
+        try:
+            os.replace(tmp, path)
+        except PermissionError:
+            if os.name == "nt" and _stop_windows_process(path):
+                os.replace(tmp, path)
+            else:
+                raise
+    except PermissionError as e:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        if os.name == "nt":
+            raise PermissionError(
+                f"файл {path} занят запущенным процессом — "
+                f"закройте Antigravity / agy и повторите") from e
+        raise
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _sync_version_json_file(path, say):
+    """Потоково обновляет sha512 и size в agy.version.json рядом с бинарником."""
+    base = os.path.basename(path)
+    stem = base[:-4] if base.lower().endswith(".exe") else base
+    ver_path = os.path.join(os.path.dirname(path), f"{stem}.version.json")
+    if not os.path.isfile(ver_path):
+        return
+    try:
+        with open(ver_path, "r", encoding="utf-8") as f:
+            meta = json.load(f)
+    except (OSError, ValueError):
+        return
+    if not isinstance(meta, dict) or "sha512" not in meta:
+        return
+    new_sha512 = hash_file(path, "sha512")
+    if meta.get("sha512") == new_sha512:
+        return
+    meta["sha512"] = new_sha512
+    if "size" in meta:
+        meta["size"] = os.path.getsize(path)
+    try:
+        write_atomic_text(ver_path, json.dumps(meta, indent=2))
+        say(f"обновлён {os.path.basename(ver_path)}")
+    except OSError:
+        pass
+
+
 def write_sidecar(path, record):
     write_atomic_text(sidecar_path(path), json.dumps(record, indent=1))
 
@@ -1777,16 +1946,17 @@ def _carry_over_sites(path, data, arch, found, say):
     return out
 
 
-def apply_patch(path, data, arch, found, say, check_only):
+def apply_patch(path, data, arch, found, say, check_only, close_cb=None):
     todo = [(f.site, f.offset) for f in found if f.stock]
     if not todo:
         say("уже пропатчено: " + ", ".join(
             f"{f.site.id} @0x{f.offset:X}" for f in found if f.patched))
         return 0
 
+    sha_before = hash_file(path) if isinstance(data, mmap.mmap) else hashlib.sha256(data).hexdigest()
     record = {"version": 4, "arch": arch,
               "format": detect_arch(data)[1],
-              "sha256_before": hashlib.sha256(data).hexdigest(), "sites": []}
+              "sha256_before": sha_before, "sites": []}
     # Если часть площадок уже пропатчена (например, прошлый запуск успел
     # сделать только половину), их исходные байты лежат в старом sidecar.
     # Без переноса этих записей они пропадут, а на ARM64 откат по одним лишь
@@ -1799,11 +1969,11 @@ def apply_patch(path, data, arch, found, say, check_only):
         # иначе сверка откатa сравнивала бы с полупатченным файлом
         prev = read_sidecar(path) or {}
         record["sha256_before"] = prev.get("sha256_before") or record["sha256_before"]
-    new_bytes = {}
+    patches = []
     for site, off in todo:
-        original = data[off:off + site.length]
+        original = bytes(data[off:off + site.length])
         new = site.patch(data, off)
-        new_bytes[off] = new
+        patches.append((off, new))
         say(f"  {site.id}: 0x{off:X}  {hexsp(original)}  ->  {hexsp(new)}")
         record["sites"].append({"id": site.id, "offset": off,
                                 "original": original.hex(), "patched": new.hex()})
@@ -1812,87 +1982,88 @@ def apply_patch(path, data, arch, found, say, check_only):
         say("режим --check: файл не изменён")
         return 0
 
-    buf = bytearray(data)
-    for off, new in new_bytes.items():
-        buf[off:off + len(new)] = new
-    # bytes(buf) — копия всех 272 МБ, а хеш нужен дважды (в sidecar и в
-    # отчёте). Считаем один раз и переиспользуем.
-    patched_bytes = bytes(buf)
-    digest = sha256(patched_bytes)
-    record["sha256_after"] = digest
-
     # Окно между подменой бинарника и записью sidecar закрываем намерением:
     # sidecar с полем "pending" кладётся ДО записи файла. Если процесс убьют
     # между шагами, следующий запуск увидит pending и не поверит ему как
     # готовому описанию (read_sidecar такой sidecar отбрасывает), но исходные
     # байты уже будут на диске — их хватит, чтобы снять патч вручную.
-    #
-    # Порядок «файл, затем sidecar» оставлен сознательно: если бы sidecar
-    # без pending лёг первым, он описывал бы патч, которого ещё нет, и
-    # sha256_after не совпал бы с файлом.
     record["pending"] = True
     write_sidecar(path, record)
-    write_atomic(path, buf)
+    write_atomic_patched(path, patches, close_cb=close_cb)
+    digest = hash_file(path)
+    cur_size, cur_mtime = _file_stamp(path)
     record.pop("pending")
+    record["sha256_after"] = digest
+    record["size"] = cur_size
+    record["mtime_ns"] = cur_mtime
     write_sidecar(path, record)
-    _sync_version_json(path, patched_bytes, say)
+    _sync_version_json_file(path, say)
     say(f"готово. новый sha256={digest[:16]}…")
     announce_signature(path, say)
     return 0
 
 
-def undo_patch(path, data, arch, found, say):
+def undo_patch(path, data, arch, found, say, close_cb=None):
     record = read_sidecar(path)
-    buf = bytearray(data)
+    patches = []
     done = []
 
-    if record and not sidecar_matches(record, data, say):
+    if record and not sidecar_matches(record, data, say, path=path):
         record = None
 
+    data_len = len(data)
     if record and record.get("arch") == arch:
         for entry in record["sites"]:
             off, sid = entry["offset"], entry["id"]
             expect = bytes.fromhex(entry["patched"])
             # смещение из sidecar — данные с диска: битый или подменённый
             # sidecar не должен привести к записи за пределами файла
-            if not (0 <= off and off + len(expect) <= len(buf)):
+            if not (0 <= off and off + len(expect) <= data_len):
                 print(f"  {sid}: смещение 0x{off:X} вне файла — пропущено",
                       file=sys.stderr)
                 continue
-            if bytes(buf[off:off + len(expect)]) != expect:
+            if bytes(data[off:off + len(expect)]) != expect:
                 print(f"  {sid}: байты не совпадают с записанным патчем — "
                       f"пропущено", file=sys.stderr)
                 continue
             orig = bytes.fromhex(entry["original"])
-            buf[off:off + len(orig)] = orig
+            patches.append((off, orig))
             say(f"  снят {sid} @0x{off:X}")
             done.append(sid)
         if not done:
             print("sidecar есть, но откатывать нечего", file=sys.stderr)
             return 1
-        verify_restore(record, buf, done, found, say)
     else:
         for f in found:
             if len(f.patched) != 1:
                 continue
             off = f.patched[0]
-            orig = f.site.restore(buf, off)
+            orig = f.site.restore(data, off)
             if orig is None:
                 print(f"  {f.site.id}: откат требует sidecar (исходные байты "
                       f"не вычисляются) — пропущено", file=sys.stderr)
                 continue
-            buf[off:off + len(orig)] = orig
+            patches.append((off, orig))
             say(f"  снят {f.site.id} @0x{off:X} (вычислено)")
             done.append(f.site.id)
         if not done:
             print("файл не пропатчен — откатывать нечего")
             return 0
 
-    restored_bytes = bytes(buf)
-    write_atomic(path, buf)
+    write_atomic_patched(path, patches, close_cb=close_cb)
+    restored_digest = hash_file(path)
+    if record and record.get("arch") == arch:
+        expect = record.get("sha256_before")
+        if expect and len(done) == len(record["sites"]):
+            if restored_digest == expect:
+                say("сверка: файл совпал с исходным до патча")
+            else:
+                print(f"  внимание: после откатa файл {restored_digest[:16]}… не совпал с "
+                      f"исходным {expect[:16]}… — бинарник менялся после патча",
+                      file=sys.stderr)
     keep_sidecar_for_rest(path, record, done)
-    _sync_version_json(path, restored_bytes, say)
-    say(f"готово, sha256={sha256(restored_bytes)[:16]}…")
+    _sync_version_json_file(path, say)
+    say(f"готово, sha256={restored_digest[:16]}…")
     announce_signature(path, say)
     return 0
 
@@ -1948,7 +2119,7 @@ def keep_sidecar_for_rest(path, record, done):
           file=sys.stderr)
 
 
-def sidecar_matches(record, data, say):
+def sidecar_matches(record, data, say, path=None):
     """Подходит ли sidecar к ЭТОМУ файлу.
 
     Sidecar описывает конкретный бинарник по смещениям. Если agy обновился,
@@ -1978,7 +2149,8 @@ def sidecar_matches(record, data, say):
         say("sidecar без контрольной суммы (старый формат) — не доверяю, "
             "откат вычислением")
         return False
-    actual = hashlib.sha256(data).hexdigest()
+    actual = (hash_file(path) if (path and isinstance(data, mmap.mmap))
+              else hashlib.sha256(data).hexdigest())
     if actual == expect:
         return True
     say(f"sidecar устарел (файл {actual[:16]}…, sidecar {expect[:16]}…) — "
@@ -2148,7 +2320,7 @@ def _binary_json_entry(kind, path, data, arch, fmt, found, syms):
         "format": fmt,
         "arch": arch,
         "size": len(data),
-        "sha256": sha256(data),
+        "sha256": (hash_file(path) if isinstance(data, mmap.mmap) else sha256(data)),
         "state": _binary_state_key(found),
         "pclntab_ok": bool(syms.ok),
         "autostart": autostart_state(),
@@ -2164,7 +2336,7 @@ def _ide_json_entry(path, data):
         "format": "js",
         "arch": None,
         "size": len(data),
-        "sha256": sha256(data),
+        "sha256": (hash_file(path) if isinstance(data, mmap.mmap) else sha256(data)),
         "state": ide_state(data),
         "autostart": autostart_state(),
         "watched": _path_is_watched(path),
@@ -2206,7 +2378,8 @@ def announce_signature(path, say):
 def report(path, data, arch, fmt, found, syms, say):
     say(f"файл:    {path}")
     say(f"формат:  {fmt}, {arch}, {len(data)} байт")
-    say(f"sha256:  {sha256(data)[:16]}…")
+    digest = hash_file(path) if isinstance(data, mmap.mmap) else sha256(data)
+    say(f"sha256:  {digest[:16]}…")
     if not syms.ok:
         say("pclntab: не разобран — площадки ищутся по всему файлу (менее строго)")
     for f in found:
@@ -2268,8 +2441,10 @@ def main():
                     version=f"agpatch {VERSION}")
     ap.add_argument("--status", action="store_true",
                     help="одна строка: пропатчен ли бинарник и включён ли автопатч")
+    ap.add_argument("--doctor", action="store_true",
+                    help="диагностика системы: права, цели, автопатч и статусы")
     ap.add_argument("--json", action="store_true",
-                    help="машиночитаемый вывод JSON для --status и --check")
+                    help="машиночитаемый вывод JSON для --status, --check или --doctor")
     ap.add_argument("--no-notify", action="store_true",
                     help="не показывать уведомление при неудаче")
     ap.add_argument("--print-path", action="store_true",
@@ -2369,10 +2544,60 @@ def _run_gui():
     return 0
 
 
+def _run_doctor(args):
+    """Краткая диагностика окружения, прав и всех найденных целей."""
+    entries = []
+    saved_all = args.all
+    saved_status = args.status
+    args.all = True
+    args.status = True
+    try:
+        for one in (_run_cli_for, _run_ide_for, _run_ls_for):
+            one(args, json_out=entries)
+    finally:
+        args.all = saved_all
+        args.status = saved_status
+
+    for e in entries:
+        e["writable"] = os.access(e["path"], os.W_OK)
+
+    watched = _autostart_watched_paths()
+    info = {
+        "version": VERSION,
+        "python": sys.version.split()[0],
+        "platform": sys.platform,
+        "autostart": autostart_state(),
+        "watched_count": len(watched) if watched is not None else None,
+        "targets": entries,
+    }
+    bad = any(e["state"] in ("unknown", "ambiguous") or not e["writable"]
+              for e in entries)
+    if args.json:
+        print(json.dumps(info, ensure_ascii=False, indent=2))
+        return 1 if bad else 0
+
+    print(f"agpatch {info['version']} · Python {info['python']} · {info['platform']}")
+    wc = (f", путей слежения: {info['watched_count']}"
+          if info["watched_count"] is not None else "")
+    print(f"автопатч: {info['autostart']}{wc}")
+    if not entries:
+        print("цели: не найдено (agy / Antigravity IDE / language_server)")
+        return 0
+    for e in entries:
+        w = "rw" if e["writable"] else "ro!"
+        watch = ("auto" if e.get("watched") is True
+                 else "unwatched" if e.get("watched") is False
+                 else "?")
+        print(f"  [{e['kind']}] {e['state']:9} ({w}, {watch}) {e['path']}")
+    return 1 if bad else 0
+
+
 def _dispatch(ap, args):
     _reset_caches()
+    if args.doctor:
+        return _run_doctor(args)
     if args.json and not (args.status or args.check):
-        ap.error("--json поддерживается вместе с --status или --check")
+        ap.error("--json поддерживается вместе с --status, --check или --doctor")
 
     if args.print_path:
         # install.sh подставляет этот путь в юниты, чтобы они следили ровно
@@ -2529,55 +2754,77 @@ def _run_ide_for(args, json_out=None):
 
 
 def _run(path, args, optional_missing=False, kind="cli", json_out=None):
-    with open(path, "rb") as f:
-        data = f.read()
-
-    try:
-        arch, fmt = detect_arch(data)
-    except ValueError as e:
-        sys.exit(f"{path}: {e}")
-
-    say = (lambda *x: None) if args.quiet else print
-    syms = GoSymbols(data)
-    found = scan(data, arch, syms)
-    if optional_missing:
-        # В отдельном language_server часть CLI-проверок (например, handleAuthResult)
-        # может отсутствовать: патчим все однозначно найденные площадки, если
-        # нашлась хотя бы одна и нет неоднозначных совпадений.
-        ambiguous = [f.site.id for f in found if f.total > 1]
-        matched = [f for f in found if f.total == 1]
-        active = matched if (matched and not ambiguous) else found
-    else:
-        active = found
-
-    if json_out is not None:
-        json_out.append(_binary_json_entry(kind, path, data, arch, fmt, active, syms))
-        if args.status:
-            return 0
-        return 1 if any(f.total != 1 for f in active) else 0
-
-    # --status печатает ровно одну строку, поэтому отчёт не нужен
-    if not args.status:
-        report(path, data, arch, fmt, active, syms, say)
-
-    if args.status:
-        print(status_line(path, data, arch, active, syms))
+    # Быстрый пропуск неизменённых файлов в фоновом режиме (--quiet):
+    # если size и mtime_ns совпадают с sidecar, файл уже пропатчен и
+    # не обновлялся — не нужно ни открывать его, ни разбирать pclntab.
+    if (args.quiet and not args.check and not args.restore
+            and not args.status and json_out is None
+            and _fast_skip_unchanged(path)):
         return 0
 
-    missing = [f.site.id for f in active if f.total != 1]
-    if missing:
-        msg = (f"площадки не найдены однозначно: {missing}. Версия изменилась — "
-               f"нужна новая сигнатура (см. README). Файл не изменён.")
-        print(msg, file=sys.stderr)
-        # Тихо сломаться после обновления agy — худший исход: человек узнает
-        # об этом, только когда агент начнёт отвечать «Eligibility check failed»
-        if not args.no_notify:
-            notify("agy не пропатчен после обновления", msg)
-        return 1
+    say = (lambda *x: None) if args.quiet else print
+    with _MappedFile(path) as data:
+        try:
+            arch, fmt = detect_arch(data)
+        except ValueError as e:
+            sys.exit(f"{path}: {e}")
 
-    if args.restore:
-        return undo_patch(path, data, arch, active, say)
-    return apply_patch(path, data, arch, active, say, args.check)
+        syms = GoSymbols(data)
+        found = scan(data, arch, syms)
+        if optional_missing:
+            # В отдельном language_server часть CLI-проверок (например, handleAuthResult)
+            # может отсутствовать: патчим все однозначно найденные площадки, если
+            # нашлась хотя бы одна и нет неоднозначных совпадений.
+            ambiguous = [f.site.id for f in found if f.total > 1]
+            matched = [f for f in found if f.total == 1]
+            active = matched if (matched and not ambiguous) else found
+        else:
+            active = found
+
+        if json_out is not None:
+            json_out.append(_binary_json_entry(kind, path, data, arch, fmt, active, syms))
+            if args.status:
+                return 0
+            return 1 if any(f.total != 1 for f in active) else 0
+
+        # --status печатает ровно одну строку, поэтому отчёт не нужен;
+        # на --quiet не тратим время на sha256 всего файла ради пустого print
+        if not args.status and not args.quiet:
+            report(path, data, arch, fmt, active, syms, say)
+
+        if args.status:
+            print(status_line(path, data, arch, active, syms))
+            return 0
+
+        missing = [f.site.id for f in active if f.total != 1]
+        if missing:
+            msg = (f"площадки не найдены однозначно: {missing}. Версия изменилась — "
+                   f"нужна новая сигнатура (см. README). Файл не изменён.")
+            print(msg, file=sys.stderr)
+            # Тихо сломаться после обновления agy — худший исход: человек узнает
+            # об этом, только когда агент начнёт отвечать «Eligibility check failed»
+            if not args.no_notify:
+                notify("agy не пропатчен после обновления", msg)
+            return 1
+
+        close_cb = data.close if isinstance(data, mmap.mmap) else None
+        if args.restore:
+            return undo_patch(path, data, arch, active, say, close_cb=close_cb)
+        rc = apply_patch(path, data, arch, active, say, args.check, close_cb=close_cb)
+        # Если файл уже был пропатчен, но в старом sidecar ещё нет size/mtime_ns,
+        # дописываем штамп после проверки sha256_after, чтобы следующие --quiet
+        # срабатывали мгновенно.
+        if rc == 0 and not args.check and all(f.patched for f in active):
+            rec = read_sidecar(path)
+            if rec and not rec.get("partial") and (
+                    not isinstance(rec.get("size"), int)
+                    or not isinstance(rec.get("mtime_ns"), int)):
+                if sidecar_matches(rec, data, lambda *x: None, path=path):
+                    cur_size, cur_mtime = _file_stamp(path)
+                    rec["size"] = cur_size
+                    rec["mtime_ns"] = cur_mtime
+                    write_sidecar(path, rec)
+        return rc
 
 
 if __name__ == "__main__":

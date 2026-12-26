@@ -154,6 +154,19 @@ $AGY_PATHS
 $LS_PATHS
 $IDE_PATH
 EOF
+        # Следим за корневыми папками расширений, чтобы обновление language_server
+        # в новый версионный каталог (...-1.x.y) тоже запускало agpatch.service.
+        for ext_dir in \
+            "$HOME/.vscode/extensions" \
+            "$HOME/.vscode-oss/extensions" \
+            "$HOME/.vscode-insiders/extensions" \
+            "$HOME/.cursor/extensions" \
+            "$HOME/.windsurf/extensions" \
+            "$HOME/.antigravity/extensions"
+        do
+            [ -d "$ext_dir" ] && WATCH_LINES="$WATCH_LINES
+PathChanged=$ext_dir"
+        done
         cat > "$SYSTEMD/agpatch.path" <<EOF
 [Unit]
 Description=Следить за обновлением agy, Antigravity IDE и language_server
