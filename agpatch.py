@@ -48,7 +48,7 @@ import subprocess
 import sys
 import time
 
-VERSION = "1.4.1"
+VERSION = "1.4.2"
 SIDECAR_SUFFIX = ".agpatch.json"
 
 
