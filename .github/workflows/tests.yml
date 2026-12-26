@@ -88,3 +88,16 @@ jobs:
           assert out != d, "файл не изменился"
           print("патч на Python", sys.version.split()[0], "работает")
           EOF
+
+  agroute-rust:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: agroute
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run Rust unit tests
+        run: cargo test --locked
+      - name: Build release binary
+        run: cargo build --release --locked

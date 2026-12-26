@@ -78,6 +78,17 @@ ftp://bad.example:21
         routes[4].worker_resolve_arg().as_deref(),
         Some("my-relay.example.workers.dev:443:104.17.3.1")
     );
+    let custom_port = Candidate::WorkerRelay(
+        "wss://my-relay.example.workers.dev:8443/apiws@104.17.3.1".to_string(),
+    );
+    assert_eq!(
+        custom_port.worker_trace_url().as_deref(),
+        Some("https://my-relay.example.workers.dev:8443/trace")
+    );
+    assert_eq!(
+        custom_port.worker_resolve_arg().as_deref(),
+        Some("my-relay.example.workers.dev:8443:104.17.3.1")
+    );
     assert_eq!(routes[0].worker_trace_url(), None);
 }
 

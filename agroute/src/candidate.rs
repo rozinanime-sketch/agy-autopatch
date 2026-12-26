@@ -74,8 +74,8 @@ impl Candidate {
         Some((host, port, path, edge_ip.map(|s| s.to_string())))
     }
 
-    /// Преобразует URL воркера `wss://host/path[@edge_ip]` в `https://host/trace`
-    /// (наш эндпоинт в `worker/worker.js`, который возвращает реальный `ext_loc` и `worker_colo`).
+    /// Преобразует URL воркера `wss://host[:port]/path[@edge_ip]` в `https://host[:port]/trace`
+    /// (сохраняя явный порт, если он указан, например `:8443`).
     pub fn worker_trace_url(&self) -> Option<String> {
         let (url, _) = self.split_worker()?;
         let (scheme, rest) = if let Some(r) = url.strip_prefix("wss://") {

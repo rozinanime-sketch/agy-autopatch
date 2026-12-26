@@ -8,7 +8,7 @@ use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use base64::Engine;
 use rustls::pki_types::ServerName;
@@ -165,15 +165,10 @@ fn connect_upstream_addr(target: &WorkerTarget) -> io::Result<SocketAddr> {
 
 fn random_bytes<const N: usize>() -> [u8; N] {
     let mut out = [0u8; N];
-    let mut seed = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0x9e37_79b9_7f4a_7c15);
-    seed ^= &out as *const _ as u64;
-    for b in &mut out {
-        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-        *b = (seed >> 33) as u8;
-    }
+    rustls::crypto::aws_lc_rs::default_provider()
+        .secure_random
+        .fill(&mut out)
+        .expect("OS CSPRNG failed");
     out
 }
 
