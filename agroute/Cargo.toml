@@ -1,0 +1,21 @@
+[package]
+name = "agroute"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+description = "Region-checking route selector and WS-relay launcher for agy (inspired by net_surgeon)"
+
+[dependencies]
+rustls = "0.23"
+webpki-roots = "1"
+base64 = "0.22"
+
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+libc = "0.2"
+
+[profile.release]
+strip = true
+lto = true
+codegen-units = 1
+opt-level = "s"

@@ -1,0 +1,11 @@
+name = "agroute-probe"
+main = "worker.js"
+compatibility_date = "2026-12-01"
+
+[[durable_objects.bindings]]
+name = "REGION_DO"
+class_name = "RegionDO"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["RegionDO"]
