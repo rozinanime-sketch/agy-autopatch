@@ -81,6 +81,8 @@ Antigravity поставляется в трёх видах, и `agpatch` раб
 | «not available in your location» / «Unable to verify account eligibility» | в клиенте | **да** |
 | `400 User location is not supported for the API use.` | на сервере Google | **нет** |
 
+> **Экспериментальный модуль:** см. [**`agroute/`**](agroute/README.md) — необязательный модуль на Rust (Tkinter GUI, EN/RU/ZH, официальный белый список на 222 страны), который проверяет страну выхода и запускает `agy` через ваш прокси/VPN или личный Cloudflare Worker. Работа зависит от провайдера и региона.
+
 Строки `User location is not supported` в бинарнике нет вообще — её возвращает сервер Google по вашему IP. Проверено на реальном российском IP без прокси:
 
 ```

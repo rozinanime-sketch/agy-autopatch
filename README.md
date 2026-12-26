@@ -84,6 +84,8 @@ Because Go sites are located by **function name** in `pclntab` and register numb
 | `"not available in your location"` / `"Unable to verify account eligibility"` | in the client | **yes** |
 | `400 User location is not supported for the API use.` | on Google's server | **no** |
 
+> **Experimental companion module:** see [**`agroute/`**](agroute/README.md) — an optional Rust route-checker and launcher (Tkinter GUI, EN/RU/ZH, official 222-country allowlist) that can be used with your own proxy/VPN or an experimental personal Cloudflare Worker relay. Depends on your ISP and region.
+
 The string `User location is not supported` is not in the binary at all — Google's server produces it based on your IP. Verified on a Russian IP without a proxy:
 
 ```

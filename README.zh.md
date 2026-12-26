@@ -44,6 +44,8 @@ irm https://raw.githubusercontent.com/rozinanime-sketch/agy-autopatch/master/ins
 | `"not available in your location"` / `"Unable to verify account eligibility"` / `"account is ineligible"` | 客户端本地 | **可以** |
 | `400 User location is not supported for the API use.` | Google 服务端（按出口 IP） | **不可以**（需自行使用代理/VPN） |
 
+> **实验性辅助模块：** 参见 [**`agroute/`**](agroute/README.md) — 可选的 Rust 路由检测与启动模块（Tkinter 图形界面，支持 EN/RU/ZH 与 Google 官方 222 国允许列表），可配合你自己的代理/VPN 或个人 Cloudflare Worker 使用（实际效果取决于运营商与地区）。
+
 ---
 
 ## 常用命令
