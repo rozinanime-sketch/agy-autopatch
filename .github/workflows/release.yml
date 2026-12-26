@@ -38,9 +38,32 @@ jobs:
           name: agpatch-windows-x64
           path: dist/agpatch.exe
 
+  build-agroute-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test and build agroute
+        working-directory: agroute
+        run: |
+          cargo test --locked
+          cargo build --release --locked
+      - name: Package agroute-linux-x86_64.tar.gz
+        run: |
+          mkdir -p pkg/agroute/worker dist
+          cp agroute/target/release/agroute pkg/agroute/agroute
+          cp agroute/agroute-run.sh agroute/agroute-gui.py agroute/setup.sh agroute/README.md pkg/agroute/
+          cp agroute/worker/worker.js agroute/worker/wrangler.toml agroute/worker/README.md pkg/agroute/worker/
+          chmod +x pkg/agroute/agroute pkg/agroute/agroute-run.sh pkg/agroute/agroute-gui.py pkg/agroute/setup.sh
+          tar -czf dist/agroute-linux-x86_64.tar.gz -C pkg agroute
+      - uses: actions/upload-artifact@v4
+        with:
+          name: agroute-linux-x64
+          path: dist/agroute-linux-x86_64.tar.gz
+
   publish-release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: build-windows-exe
+    needs: [build-windows-exe, build-agroute-linux]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -53,6 +76,10 @@ jobs:
         with:
           name: agpatch-windows-x64
           path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: agroute-linux-x64
+          path: dist
       - name: Package VS Code .vsix extension
         run: |
           cd vscode-extension
@@ -62,7 +89,7 @@ jobs:
           cp agpatch.py dist/agpatch.py
           cp install.sh dist/install.sh
           cp install.ps1 dist/install.ps1
-          (cd dist && sha256sum agpatch.exe agpatch.py install.sh install.ps1 agpatch-vscode.vsix > SHA256SUMS.txt)
+          (cd dist && sha256sum agpatch.exe agpatch.py install.sh install.ps1 agpatch-vscode.vsix agroute-linux-x86_64.tar.gz > SHA256SUMS.txt)
       - name: Generate changelog from git commits
         run: |
           PREV_TAG=$(git describe --tags --abbrev=0 "${GITHUB_REF_NAME}^" 2>/dev/null || true)
@@ -87,4 +114,5 @@ jobs:
             dist/install.sh
             dist/install.ps1
             dist/agpatch-vscode.vsix
+            dist/agroute-linux-x86_64.tar.gz
             dist/SHA256SUMS.txt

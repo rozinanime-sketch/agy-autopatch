@@ -22,7 +22,11 @@ DEFAULT_EDGE_IPS=(
 
 echo "=== Установка agroute ==="
 
-for cmd in cargo npx curl openssl; do
+REQ_CMDS=(npx curl openssl)
+if [[ ! -x "$SCRIPT_DIR/agroute" ]]; then
+    REQ_CMDS=(cargo "${REQ_CMDS[@]}")
+fi
+for cmd in "${REQ_CMDS[@]}"; do
     if ! command -v "$cmd" >/dev/null 2>&1; then
         echo "✗ Не найдена программа: $cmd"
         echo "  Установи её и запусти ./setup.sh ещё раз."
@@ -30,13 +34,16 @@ for cmd in cargo npx curl openssl; do
     fi
 done
 
-echo "→ 1/5 Собираю agroute (Rust)…"
-(cd "$SCRIPT_DIR" && cargo build --release)
-
 mkdir -p "$BIN_DIR" "$CONFIG_DIR"
-cp "$SCRIPT_DIR/target/release/agroute" "$BIN_DIR/agroute"
-cp "$SCRIPT_DIR/agroute-run.sh" "$BIN_DIR/agroute-run"
-chmod +x "$BIN_DIR/agroute" "$BIN_DIR/agroute-run"
+if [[ -x "$SCRIPT_DIR/agroute" ]]; then
+    echo "→ 1/5 Использую готовый бинарник agroute…"
+    install -m 755 "$SCRIPT_DIR/agroute" "$BIN_DIR/agroute"
+else
+    echo "→ 1/5 Собираю agroute (Rust)…"
+    (cd "$SCRIPT_DIR" && cargo build --release)
+    install -m 755 "$SCRIPT_DIR/target/release/agroute" "$BIN_DIR/agroute"
+fi
+install -m 755 "$SCRIPT_DIR/agroute-run.sh" "$BIN_DIR/agroute-run"
 
 echo "→ 2/5 Готовлю секретный токен…"
 if [[ -s "$TOKEN_FILE" ]]; then
