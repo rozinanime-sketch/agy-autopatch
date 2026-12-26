@@ -35,9 +35,12 @@ STRINGS: dict[str, dict[str, str]] = {
         "status_fail": "No authorized route responded within the region policy.",
         "btn_check": "CHECK ROUTE",
         "btn_launch": "DEPLOY AGY",
+        "btn_ide": "LAUNCH IDE",
         "btn_setup": "SETUP WORKER",
         "btn_clear": "CLEAR",
         "btn_quit": "EXIT",
+        "ide_missing": "Antigravity IDE was not found in PATH or ~/.local/bin.",
+        "ide_launched": "Antigravity IDE launched via agroute tunnel.",
         "chip_bin": "BINARY",
         "chip_cfg": "ROUTES",
         "chip_tok": "TOKEN",
@@ -64,9 +67,12 @@ STRINGS: dict[str, dict[str, str]] = {
         "status_fail": "Подходящий маршрут из списка не найден.",
         "btn_check": "ПРОВЕРИТЬ МАРШРУТ",
         "btn_launch": "ЗАПУСТИТЬ AGY",
+        "btn_ide": "ЗАПУСТИТЬ IDE",
         "btn_setup": "НАСТРОИТЬ ВОРКЕР",
         "btn_clear": "ОЧИСТИТЬ",
         "btn_quit": "ВЫХОД",
+        "ide_missing": "Antigravity IDE не найдена в PATH или ~/.local/bin.",
+        "ide_launched": "Antigravity IDE запущена через туннель agroute.",
         "chip_bin": "БИНАРНИК",
         "chip_cfg": "МАРШРУТЫ",
         "chip_tok": "ТОКЕН",
@@ -93,9 +99,12 @@ STRINGS: dict[str, dict[str, str]] = {
         "status_fail": "未找到符合地区策略的可用路由。",
         "btn_check": "检测路由",
         "btn_launch": "启动 AGY",
+        "btn_ide": "启动 IDE",
         "btn_setup": "配置 WORKER",
         "btn_clear": "清空",
         "btn_quit": "退出",
+        "ide_missing": "未在 PATH 或 ~/.local/bin 中找到 Antigravity IDE。",
+        "ide_launched": "已通过 agroute 隧道启动 Antigravity IDE。",
         "chip_bin": "核心程序",
         "chip_cfg": "路由列表",
         "chip_tok": "访问令牌",
@@ -152,6 +161,17 @@ def find_agroute() -> Path | None:
     fallback = Path.home() / ".local" / "bin" / "agroute"
     if fallback.is_file() and os.access(fallback, os.X_OK):
         return fallback
+    return None
+
+
+def find_ide() -> Path | None:
+    for name in ("antigravity-ide", "antigravity"):
+        found = shutil.which(name)
+        if found:
+            return Path(found)
+        local = Path.home() / ".local" / "bin" / name
+        if local.is_file() and os.access(local, os.X_OK):
+            return local
     return None
 
 
@@ -290,9 +310,11 @@ class App(tk.Tk):
         self.chip_tok_box, self.chip_tok_lbl, self.chip_tok_val = self._make_chip(chips)
         self.chip_tok_box.pack(side="left")
 
-        # Action Buttons
-        btn_row = tk.Frame(self, bg=BG, padx=22, pady=16)
+        # Action Buttons (2x2 clean tactical grid)
+        btn_row = tk.Frame(self, bg=BG, padx=22, pady=14)
         btn_row.pack(fill="x")
+        btn_row.columnconfigure(0, weight=1, uniform="btns")
+        btn_row.columnconfigure(1, weight=1, uniform="btns")
 
         self.btn_launch = tk.Button(
             btn_row,
@@ -304,12 +326,31 @@ class App(tk.Tk):
             relief="flat",
             bd=0,
             padx=18,
-            pady=12,
+            pady=11,
             font=("TkFixedFont", 10, "bold"),
             cursor="hand2",
         )
-        self.btn_launch.pack(side="left", fill="x", expand=True, padx=(0, 8))
+        self.btn_launch.grid(row=0, column=0, sticky="ew", padx=(0, 6), pady=(0, 8))
         self._bind_hover(self.btn_launch, ORANGE, ORANGE_HOVER)
+
+        self.btn_ide = tk.Button(
+            btn_row,
+            command=self._launch_ide,
+            bg=BTN_DARK,
+            fg=FG,
+            activebackground=BTN_DARK_HOVER,
+            activeforeground=FG,
+            highlightbackground=ORANGE,
+            highlightthickness=1,
+            relief="flat",
+            bd=0,
+            padx=18,
+            pady=11,
+            font=("TkFixedFont", 10, "bold"),
+            cursor="hand2",
+        )
+        self.btn_ide.grid(row=0, column=1, sticky="ew", padx=(6, 0), pady=(0, 8))
+        self._bind_hover(self.btn_ide, BTN_DARK, BTN_DARK_HOVER)
 
         self.btn_check = tk.Button(
             btn_row,
@@ -323,11 +364,11 @@ class App(tk.Tk):
             relief="flat",
             bd=0,
             padx=16,
-            pady=12,
+            pady=10,
             font=("TkFixedFont", 9, "bold"),
             cursor="hand2",
         )
-        self.btn_check.pack(side="left", fill="x", expand=True, padx=4)
+        self.btn_check.grid(row=1, column=0, sticky="ew", padx=(0, 6))
         self._bind_hover(self.btn_check, BTN_DARK, BTN_DARK_HOVER)
 
         self.btn_setup = tk.Button(
@@ -342,11 +383,11 @@ class App(tk.Tk):
             relief="flat",
             bd=0,
             padx=16,
-            pady=12,
+            pady=10,
             font=("TkFixedFont", 9, "bold"),
             cursor="hand2",
         )
-        self.btn_setup.pack(side="left", fill="x", expand=True, padx=(8, 0))
+        self.btn_setup.grid(row=1, column=1, sticky="ew", padx=(6, 0))
         self._bind_hover(self.btn_setup, BTN_DARK, BTN_DARK_HOVER)
 
         # Telemetry Log
@@ -437,6 +478,7 @@ class App(tk.Tk):
         self.lbl_title.config(text=self.t("title"))
         self.lbl_subtitle.config(text=self.t("subtitle"))
         self.btn_launch.config(text=f"▸ {self.t('btn_launch')}")
+        self.btn_ide.config(text=f"▸ {self.t('btn_ide')}")
         self.btn_check.config(text=self.t("btn_check"))
         self.btn_setup.config(text=self.t("btn_setup"))
         self.btn_clear.config(text=self.t("btn_clear"))
@@ -549,6 +591,25 @@ class App(tk.Tk):
         if not runner.is_file():
             runner = Path.home() / ".local" / "bin" / "agroute-run"
         self._open_in_terminal(runner)
+
+    def _launch_ide(self) -> None:
+        ide = find_ide()
+        if not ide:
+            messagebox.showinfo(self.t("window_title"), self.t("ide_missing"))
+            return
+        runner = SCRIPT_DIR / "agroute-run.sh"
+        if not runner.is_file():
+            runner = Path.home() / ".local" / "bin" / "agroute-run"
+        try:
+            subprocess.Popen(
+                [str(runner), "--", str(ide)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            self._append_log(f"[SYS] {self.t('ide_launched')}")
+        except Exception as exc:
+            self._append_log(f"[ERR] {exc}")
 
     def _run_setup(self) -> None:
         self._open_in_terminal(SCRIPT_DIR / "setup.sh")
