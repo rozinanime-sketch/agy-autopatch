@@ -1,6 +1,6 @@
 # agy-autopatch (`agpatch`) — снятие проверки региона в Google Antigravity
 
-[English](README.md) · **Русский**
+[English](README.md) · **Русский** · [中文](README.zh.md)
 
 [![Tests](https://github.com/rozinanime-sketch/agy-autopatch/actions/workflows/tests.yml/badge.svg)](https://github.com/rozinanime-sketch/agy-autopatch/actions/workflows/tests.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
