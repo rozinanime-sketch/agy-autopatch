@@ -199,9 +199,7 @@ resetIsTierGCPTos(),true){ ... }
 ```
 
 The field name is minified and changes between builds, so the pattern matches any
-`this._<anything>.isGoogleInternal`, not a fixed string. That exact expression was
-found independently by two other projects (QNIX-Dev and AvenCores) — it is a real
-gate, not a coincidence.
+`this._<anything>.isGoogleInternal`, not a fixed string.
 
 This check is **not** in the IDE's main binary: `antigravity-ide` (190 MB) contains
 `PersonalAuthValidator` zero times, and no `language_server` file ships in the
@@ -531,24 +529,6 @@ The macOS branch is a known gap: the `codesign --force --sign -` re-signing and
 the launchd units are written but have not been exercised on real Apple hardware
 — only the Mach-O parsing is covered by tests. Reports from a real Mac are
 welcome.
-
-## Relation to other projects
-
-The gates are not a discovery: the same thing was found independently by
-[QNIX-Dev/eligibility-antigravity-patcher](https://github.com/QNIX-Dev/eligibility-antigravity-patcher)
-(MIT) and [AvenCores/open-antigravity-patcher](https://github.com/AvenCores/open-antigravity-patcher)
-(GPL-3.0, forked by [Milordick](https://github.com/Milordick/open-antigravity-patcher)).
-Both also patch the IDE's `main.js`, and they were first to that file — credit
-there. The code here was written from the disassembly and does not overlap with
-their sources.
-
-What makes it different: those projects patch **once** — after an update you have
-to run the patcher manually again. Here autostart is configured (a systemd path
-unit on Linux, launchd `WatchPaths` on macOS) so both the CLI and the IDE
-re-patch themselves.
-
-If you want a TUI, account profiles and quota monitoring, take QNIX. If you want a
-patch you do not have to remember after every update, this repository.
 
 ## License
 

@@ -36,6 +36,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-node@v4
         with:
           node-version: "20"
@@ -53,9 +55,23 @@ jobs:
           cp install.sh dist/install.sh
           cp install.ps1 dist/install.ps1
           (cd dist && sha256sum agpatch.exe agpatch.py install.sh install.ps1 agpatch-vscode.vsix > SHA256SUMS.txt)
+      - name: Generate changelog from git commits
+        run: |
+          PREV_TAG=$(git describe --tags --abbrev=0 "${GITHUB_REF_NAME}^" 2>/dev/null || true)
+          {
+            echo "## What's Changed"
+            echo ""
+            if [ -n "$PREV_TAG" ]; then
+              git log --pretty=format:"- %s (%h)" "${PREV_TAG}..${GITHUB_REF_NAME}"
+            else
+              git log -n 10 --pretty=format:"- %s (%h)"
+            fi
+            echo ""
+          } > dist/RELEASE_NOTES.md
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          body_path: dist/RELEASE_NOTES.md
           generate_release_notes: true
           files: |
             dist/agpatch.exe
