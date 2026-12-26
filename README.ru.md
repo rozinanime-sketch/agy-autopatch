@@ -150,10 +150,19 @@ agpatch --ls            # только отдельные бинарники lan
 agpatch --check         # только показать состояние
 agpatch --restore       # снять патч
 agpatch /путь/к/agy     # указать бинарник явно
-agpatch --quiet         # молчать, если уже пропатчено (для автопатча)
+agpatch --quiet         # молчать, если уже пропатчено (быстрый пропуск по size+mtime_ns)
 agpatch --status        # по одной строке на бинарник: патч и автопатч
+agpatch --doctor        # диагностика: версия, Python, автопатч, права и все цели
+agpatch --json          # машиночитаемый JSON для --status, --check или --doctor
+agpatch --version       # показать версию agpatch
 agpatch --no-notify     # не показывать уведомление при неудаче
 ```
+
+Бинарники читаются через `mmap.ACCESS_READ` с `madvise` (личная память
+`RssAnon` ≈ `9 МБ`), а запись идёт атомарно чанками по 4 МБ без полной копии
+файла в куче Python. На Linux `install.sh` дополнительно следит за
+существующими папками расширений, чтобы обновление `language_server` в новый
+версионный каталог тоже запускало `agpatch.service`.
 
 Коды возврата: `0` — пропатчено или уже было; `1` — площадки не найдены
 (версия изменилась) или откат невозможен. В случае `1` файл **не изменяется**,
@@ -161,11 +170,17 @@ agpatch --no-notify     # не показывать уведомление пр�
 `osascript`). Это важно именно для автопатча: без него о поломке после
 обновления agy узнаёшь только по странным ответам агента.
 
-`--status` выглядит так:
+`--status` и `--doctor` выглядят так:
 
 ```
 $ agpatch --status
 патч на месте: /home/user/.local/bin/agy (x64, 272 МБ) · автопатч включён (systemd)
+
+$ agpatch --doctor
+agpatch 1.2.0 · Python 3.14.10 · linux
+автопатч: включён (systemd), путей слежения: 4
+  [cli] patched   (rw, auto) /home/user/.local/bin/agy
+  [ide] patched   (rw, auto) /home/user/.local/share/antigravity-ide/resources/app/out/main.js
 ```
 
 ## Два продукта — две разные проверки

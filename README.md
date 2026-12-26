@@ -155,10 +155,18 @@ agpatch --ls            # standalone language_server binaries only
 agpatch --check         # report the state only
 agpatch --restore       # remove the patch
 agpatch /path/to/agy    # point at a specific binary
-agpatch --quiet         # stay silent when already patched (for autostart)
+agpatch --quiet         # stay silent when already patched (fast-skip via size+mtime_ns)
 agpatch --status        # one line per binary: patched or not, autostart on or off
+agpatch --doctor        # diagnostics: version, Python, autostart, permissions, targets
+agpatch --json          # machine-readable JSON output for --status, --check, or --doctor
+agpatch --version       # print agpatch version
 agpatch --no-notify     # no desktop notification on failure
 ```
+
+Binaries are opened via `mmap.ACCESS_READ` with `madvise` hints and patched
+atomically using streaming 4 MB chunks (no full-file copy in Python heap).
+On Linux, `install.sh` also watches existing extension root directories so
+`language_server` updates into new version folders trigger `agpatch.service`.
 
 Exit codes: `0` — patched, or already was; `1` — sites not found (the version
 changed) or a rollback is impossible. On `1` the file is **not modified**, and a
@@ -166,11 +174,17 @@ desktop notification is shown (Linux `notify-send`, macOS `osascript`). That
 matters for autostart: without it you would only learn about a breakage after an
 agy update from strange agent answers.
 
-`--status` looks like this:
+`--status` and `--doctor` look like this:
 
 ```
 $ agpatch --status
 patched: /home/user/.local/bin/agy (x64, 272 MB) · autostart enabled (systemd)
+
+$ agpatch --doctor
+agpatch 1.2.0 · Python 3.14.10 · linux
+автопатч: включён (systemd), путей слежения: 4
+  [cli] patched   (rw, auto) /home/user/.local/bin/agy
+  [ide] patched   (rw, auto) /home/user/.local/share/antigravity-ide/resources/app/out/main.js
 ```
 
 ## Two products, two different checks
