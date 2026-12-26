@@ -16,32 +16,23 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.13"
+          python-version: "3.12"
       - name: Run unit tests
         run: python -m unittest discover -s tests -v
-      - name: Install PyInstaller
-        run: python -m pip install --upgrade pip pyinstaller
-      - name: Build agpatch.exe
+      - name: Install Nuitka
+        run: python -m pip install --upgrade pip nuitka zstandard
+      - name: Build agpatch.exe with Nuitka
         run: >
-          pyinstaller --onefile --clean --name agpatch
-          --exclude-module unittest
-          --exclude-module pydoc
-          --exclude-module doctest
-          --exclude-module xmlrpc
-          --exclude-module ftplib
-          --exclude-module imaplib
-          --exclude-module poplib
-          --exclude-module smtplib
-          --exclude-module sqlite3
-          --exclude-module turtle
-          --exclude-module turtledemo
-          --exclude-module lib2to3
-          --exclude-module distutils
-          --exclude-module venv
-          --exclude-module ensurepip
+          python -m nuitka --onefile --assume-yes-for-downloads --lto=yes
+          --enable-plugin=tk-inter
+          --output-dir=dist --output-filename=agpatch.exe
+          --nofollow-import-to=unittest,pydoc,doctest,xmlrpc,ftplib,imaplib,poplib,smtplib,sqlite3,turtle,turtledemo,lib2to3,distutils,venv,ensurepip
           agpatch.py
       - name: Smoke test agpatch.exe
-        run: .\dist\agpatch.exe --help
+        run: |
+          .\dist\agpatch.exe --help
+          .\dist\agpatch.exe --version
+          Get-Item .\dist\agpatch.exe | Select-Object Name, Length
       - uses: actions/upload-artifact@v4
         with:
           name: agpatch-windows-x64
