@@ -19,6 +19,36 @@ jobs:
           python-version: ${{ matrix.python }}
       - name: run tests
         run: python -m unittest discover -s tests -v
+      - name: macOS real codesign smoke test
+        if: runner.os == 'macOS'
+        run: |
+          python - <<'EOF'
+          import importlib.util, os, shutil, tempfile
+          spec = importlib.util.spec_from_file_location("agpatch", "agpatch.py")
+          ap = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(ap)
+          d = tempfile.mkdtemp(prefix="agpatch-macos-")
+          try:
+              bin_copy = os.path.join(d, "agy")
+              shutil.copy2("/usr/bin/true", bin_copy)
+              msg1 = ap.resign_macos(bin_copy)
+              assert msg1 == "подписан ad-hoc и проверен", msg1
+
+              bundle = os.path.join(d, "Test.app")
+              mac = os.path.join(bundle, "Contents", "MacOS")
+              out = os.path.join(bundle, "Contents", "Resources", "app", "out")
+              os.makedirs(mac)
+              os.makedirs(out)
+              shutil.copy2("/usr/bin/true", os.path.join(mac, "Test"))
+              main_js = os.path.join(out, "main.js")
+              with open(main_js, "w", encoding="utf-8") as f:
+                  f.write("console.log('ok');\n")
+              msg2 = ap.resign_ide_macos(main_js)
+              assert msg2 == "бандл подписан ad-hoc и проверен", msg2
+              print("macOS codesign OK:", msg1, "|", msg2)
+          finally:
+              shutil.rmtree(d, ignore_errors=True)
+          EOF
 
   # Патчер обещает Python 3.6+, но setup-python таких версий больше не даёт.
   # Дважды уже случалось, что тесты зелёные, а сам патч на 3.6 падает:

@@ -1471,3 +1471,45 @@ class TestModernImprovements(Tmp):
         self.assertEqual(info["version"], ap.VERSION)
         self.assertIn("autostart", info)
         self.assertIsInstance(info["targets"], list)
+
+    def test_resign_ide_macos_clears_quarantine_and_verifies(self):
+        calls = []
+
+        class FakeResult:
+            def __init__(self, rc=0, stderr=""):
+                self.returncode = rc
+                self.stderr = stderr
+
+        saved_plat = ap.sys.platform
+        saved_spawn = ap._spawn
+        ap.sys.platform = "darwin"
+        ap._spawn = lambda cmd, text=True: (calls.append(cmd), FakeResult(0))[1]
+        try:
+            msg = ap.resign_ide_macos("/Applications/Antigravity IDE.app/Contents/Resources/app/out/main.js")
+        finally:
+            ap.sys.platform = saved_plat
+            ap._spawn = saved_spawn
+
+        self.assertEqual(msg, "бандл подписан ad-hoc и проверен")
+        self.assertEqual([c[0] for c in calls], ["xattr", "codesign", "codesign"])
+        self.assertIn("--verify", calls[2])
+
+    def test_resign_macos_reports_verify_failure(self):
+        class FakeResult:
+            def __init__(self, rc=0, stderr=""):
+                self.returncode = rc
+                self.stderr = stderr
+
+        seq = [FakeResult(0), FakeResult(1, "invalid signature")]
+        saved_plat = ap.sys.platform
+        saved_spawn = ap._spawn
+        ap.sys.platform = "darwin"
+        ap._spawn = lambda cmd, text=True: seq.pop(0)
+        try:
+            msg = ap.resign_macos("/tmp/agy")
+        finally:
+            ap.sys.platform = saved_plat
+            ap._spawn = saved_spawn
+
+        self.assertIn("codesign --verify:", msg)
+        self.assertIn("invalid signature", msg)

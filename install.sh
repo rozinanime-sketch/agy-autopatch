@@ -210,6 +210,7 @@ EOF
     <array><string>$PATCHER</string><string>--all</string><string>--quiet</string></array>
     <key>WatchPaths</key>
     <array>$AGY_WATCH_PLIST$IDE_WATCH_PLIST</array>
+    <key>ThrottleInterval</key><integer>10</integer>
     <key>RunAtLoad</key><true/>
     <key>StandardErrorPath</key><string>$HOME/Library/Logs/agpatch.log</string>
 </dict>

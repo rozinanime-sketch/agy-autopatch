@@ -663,11 +663,20 @@ def resign_ide_macos(path):
     bundle = _ide_bundle(path)
     if not bundle:
         return None
+    # Снимаем карантин Gatekeeper (отсутствие xattr/атрибута — не ошибка).
+    try:
+        _spawn(["xattr", "-dr", "com.apple.quarantine", bundle], text=True)
+    except (FileNotFoundError, OSError):
+        pass
     try:
         r = _spawn(["codesign", "--force", "--deep", "--sign", "-", bundle],
                    text=True)
-        return ("бандл подписан ad-hoc" if r.returncode == 0
-                else f"codesign: {r.stderr.strip()[:120]}")
+        if r.returncode != 0:
+            return f"codesign: {r.stderr.strip()[:120]}"
+        v = _spawn(["codesign", "--verify", bundle], text=True)
+        if v.returncode != 0:
+            return f"codesign --verify: {v.stderr.strip()[:120]}"
+        return "бандл подписан ad-hoc и проверен"
     except FileNotFoundError:
         return "codesign не найден — подпишите бандл вручную"
 
@@ -1619,8 +1628,12 @@ def resign_macos(path):
         return None
     try:
         r = _spawn(["codesign", "--force", "--sign", "-", path], text=True)
-        return ("подписан ad-hoc" if r.returncode == 0
-                else f"codesign: {r.stderr.strip()[:120]}")
+        if r.returncode != 0:
+            return f"codesign: {r.stderr.strip()[:120]}"
+        v = _spawn(["codesign", "--verify", path], text=True)
+        if v.returncode != 0:
+            return f"codesign --verify: {v.stderr.strip()[:120]}"
+        return "подписан ad-hoc и проверен"
     except FileNotFoundError:
         return "codesign не найден — подпишите вручную"
 
