@@ -1,169 +1,135 @@
-# agroute (экспериментальный модуль для `agy`)
+# agroute (experimental module for `agy`)
 
-Лёгкий модуль на Rust рядом с `agpatch.py`, который:
-1. проверяет страну выхода по списку маршрутов (официальный белый список на **222 кода ISO 3166-1 alpha-2**, общий для `antigravity.google/docs/faq` и `ai.google.dev/gemini-api/docs/available-regions`);
-2. сразу отбрасывает неподходящие маршруты (`RU`, `BY`, `CN`, `HK`, `MO`, `IR`, `KP`, `SY`, `CU`, `AF`, `MM` и любые страны вне списка);
-3. поднимает локальный HTTP `CONNECT` → WebSocket туннель до **вашего личного** Cloudflare Worker (внутри `Durable Object` с подсказкой региона `enam` / `weur`);
-4. на Linux/Android умеет обходить заморозку Cloudflare на ТСПУ встроенной `fake`-приманкой без `root`;
-5. имеет простое GUI-окно на Tkinter (`agroute-gui.py`, языки **EN / RU / ZH**).
+**English** · [Русский](README.ru.md) · [中文](README.zh.md)
 
-> **Важно прочитать до запуска**
-> - **Это экспериментальный модуль, а не гарантия «навсегда».** Результат сильно **зависит от вашего провайдера**, региона и текущих правил ТСПУ.
-> - **Политика Cloudflare (ToS):** Cloudflare запрещает использовать Workers как прокси/VPN/обход гео-блокировок. Деплойте только **свой личный** воркер, никому не передавайте ссылку `*.workers.dev` и токен — делайте это на свой страх и риск.
-> - **`locationHint` (`enam` / `weur`) — это *best-effort***, а не жёсткий контракт Cloudflare.
-> - **Не вшивайте чужие бесплатные прокси:** сторонние прокси могут логировать метаданные и ваш IP.
+Lightweight Rust companion module next to `agpatch.py` that:
+1. checks the exit country against the official **222-code ISO 3166-1 alpha-2** allowlist shared by `antigravity.google/docs/faq` and `ai.google.dev/gemini-api/docs/available-regions`;
+2. immediately skips unsupported regions (`RU`, `BY`, `CN`, `HK`, `MO`, `IR`, `KP`, `SY`, `CU`, `AF`, `MM`, and any unlisted country);
+3. opens a local HTTP `CONNECT` → WebSocket tunnel to **your own personal** Cloudflare Worker (inside a `Durable Object` with `locationHint: "enam"` / `"weur"`);
+4. on Linux/Android, includes a rootless `fake` ClientHello decoy for ISPs that freeze Cloudflare connections;
+5. includes a simple Tkinter GUI launcher (`agroute-gui.py`, **EN / RU / ZH**).
+
+> **Read before using**
+> - **Experimental module, no permanent guarantee.** Results strongly **depend on your ISP**, region, and network rules.
+> - **Cloudflare Terms of Service:** Cloudflare prohibits using Workers as general-purpose proxies/VPNs/geo-bypass tools. Deploy only **your own** personal Worker, never share your `*.workers.dev` URL or token, and use at your own risk.
+> - **`locationHint` (`enam` / `weur`) is *best-effort***, not a strict Cloudflare guarantee.
+> - **Avoid random public free proxies:** third-party proxies can log metadata and your IP.
 
 ---
 
-## Как это работает (простыми словами)
+## How it works
 
 ```text
-agy → 127.0.0.1:<порт> (agroute)
-        → [на Linux: fake ClientHello на :8443]
-        → wss://<ваш-воркер>.workers.dev:8443/apiws
-        → Cloudflare Durable Object (locationHint: enam / weur)
-        → Google API (только белый список хостов на порту 443)
+agy / Antigravity IDE → 127.0.0.1:<port> (agroute)
+                        → [Linux: fake ClientHello on :8443]
+                        → wss://<your-worker>.workers.dev:8443/apiws
+                        → Cloudflare Durable Object (locationHint: enam / weur)
+                        → Google API (strict host allowlist, port 443 only)
 ```
 
-1. Сначала `agroute` проверяет эндпоинт `/trace` на воркере и смотрит **реальный внешний GeoIP** (`ipinfo.io` / `api.country.is`), а не `client_loc`.
-2. Если страна не входит в официальный белый список — маршрут сразу обрывается и проверяется следующий Anycast IP из `routes.txt`.
-3. На первом подходящем маршруте поднимается локальный прокси `127.0.0.1:<порт>` и выставляется `HTTPS_PROXY` для `agy`.
-4. **Безопасность воркера:**
-   - `/apiws` работает **только** при заданном секрете `RELAY_TOKEN` (без него отвечает `403`, с неверным — `404`);
-   - разрешён **только** узкий белый список хостов (`google.com`, `googleapis.com`, `gstatic.com`, `googleusercontent.com`, `ipinfo.io`, `api.country.is`, `www.cloudflare.com`) и **только порт `443`** — воркер не является открытым прокси.
+1. `agroute` checks `/trace` on your Worker using an **external GeoIP lookup** (`ipinfo.io` / `api.country.is`) rather than `client_loc`.
+2. If the country is not in the official allowlist, it immediately drops that candidate and tries the next Anycast IP from `routes.txt`.
+3. Once a valid route is found, it starts a local proxy on `127.0.0.1:<port>` and passes `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` to the launched program.
+4. **Worker security:**
+   - `/apiws` requires `RELAY_TOKEN` (returns `403` if unset, `404` if wrong);
+   - only a narrow allowlist of hosts (`google.com`, `googleapis.com`, `gstatic.com`, `googleusercontent.com`, `ipinfo.io`, `api.country.is`, `www.cloudflare.com`) on **port `443`** is permitted — it is not an open proxy.
 
 ---
 
-## Быстрый старт
+## Quick Start
 
-### Вариант 1 — через окно (Tkinter GUI)
+### Option 1 — GUI Window (Tkinter)
 
 ```sh
 python3 agroute/agroute-gui.py
 ```
 
-1. Нажмите **«Настроить воркер»** (откроется терминал, выполнит `setup.sh`, попросит войти в бесплатный Cloudflare в браузере).
-2. Нажмите **«Проверить маршрут»**.
-3. Нажмите **«Запустить agy»**.
+1. Click **SETUP WORKER** (runs `setup.sh` in a terminal and opens Cloudflare login in your browser).
+2. Click **CHECK ROUTE**.
+3. Click **DEPLOY AGY** (or **LAUNCH IDE** for Antigravity IDE).
 
-Переключатель языка **EN / RU / ZH** — в правом верхнем углу.
+Switch **EN / RU / ZH** in the top-right corner.
 
-### Вариант 2 — из терминала
+### Option 2 — Terminal
 
 ```sh
 cd agroute
-./setup.sh      # соберёт agroute, создаст token.txt, залогинит и задеплоит воркер
-agroute-run     # запустит agy через туннель
+./setup.sh      # installs pre-built binary (or builds with cargo), creates token.txt, deploys Worker
+agroute-run     # launches agy through the tunnel
 ```
 
-Другие примеры:
+Other examples:
 ```sh
-agroute-run --version
+agroute-run -- antigravity-ide
 agroute-run -- curl -sS https://ipinfo.io/json
 agroute --check
 agroute --json
-agroute --lang en --help
+agroute --lang zh --help
 ```
 
-### Что нужно для `./setup.sh`
-- `cargo` (Rust 1.88+)
+### Requirements for `./setup.sh`
 - `npx` (Node.js)
-- `curl`
-- `openssl`
-- Бесплатный аккаунт Cloudflare (карта не нужна).
+- `curl`, `openssl`
+- `cargo` (Rust 1.88+) — **only needed when building from source** (release archives already include the binary)
+- A free Cloudflare account (no card required).
 
 ---
 
-## Платформы и работа с `zapret`
+## Platforms & `zapret`
 
 ### Linux / Android
-- Встроенная `fake`-приманка (`AGROUTE_FAKE=1`) работает **без root** (использует `mmap` + `vmsplice` + `splice` + `IP_TTL` + `TCP_MD5SIG`).
-- При запуске в `tunnel.rs` делаются до 3 попыток: **1–2 попытки с `fake`**, **3-я попытка — обычный TLS без `fake`** (выручает, если уже включён VPN или сеть чистая).
+- Built-in `fake` decoy (`AGROUTE_FAKE=1`) works **without root** (`mmap` + `vmsplice` + `splice` + `IP_TTL` + `TCP_MD5SIG`).
+- `tunnel.rs` makes up to 3 attempts: **1–2 with `fake`**, **3rd as plain TLS** (helps automatically if you already have a VPN or a clean ISP).
 
-### Windows и сторонние DPI-утилиты (`zapret`, `zapret2`, `GoodbyeDPI`)
-Встроенный `fake.rs` использует Linux-механизмы и **на Windows через обычный сокет недоступен**.
-Если ваш провайдер глушит Cloudflare на Windows:
-1. Запустите рядом **`zapret`**, **`zapret2`** (`v1.0.9+`) или **`GoodbyeDPI`**.
-2. Запускайте `agroute` с выключенной встроенной приманкой:
+### Windows & External DPI Tools (`zapret`, `zapret2`, `GoodbyeDPI`)
+The built-in `fake.rs` is Linux/Android-only. On Windows (or Linux ISPs where `fake` doesn't match):
+1. Run **`zapret`**, **`zapret2`**, or **`GoodbyeDPI`** alongside `agroute`.
+2. Launch `agroute` with `AGROUTE_FAKE=0`:
    ```sh
    AGROUTE_FAKE=0 agroute --routes ... --run -- agy
    ```
-   *(На Linux вы тоже можете использовать `zapret` / `zapret2` точно так же с `AGROUTE_FAKE=0`, если встроенный `fake` не пробивает именно вашего провайдера.)*
 
-> Полноценный встроенный `WinDivert`-перехват для Windows в `agroute` пока не добавлен: это требует драйвера, прав администратора, борьбы с антивирусами и живой проверки на реальной Windows.
+> Pre-built `agroute-linux-x86_64.tar.gz` and `agroute-windows-x86_64.zip` archives are attached to GitHub Releases. Built-in Windows `WinDivert` support is not included yet.
 
 ---
 
-## Файлы конфигурации (`~/.config/agroute/`)
+## Configuration (`~/.config/agroute/`)
 
-| Файл | Назначение |
+| File | Purpose |
 |---|---|
-| `routes.txt` | Список маршрутов (по одному на строку, `#` — комментарии): `direct`, `http://...`, `socks5h://...`, `wss://<worker>.workers.dev:8443/apiws@<edge_ip>` |
-| `token.txt` | Секрет `RELAY_TOKEN` (права `600`, создаётся `setup.sh`). **Имеет приоритет** над старой переменной `AGROUTE_RELAY_TOKEN`. |
-| `pin.txt` | Необязательно: жёстко закреплённый маршрут (если у вас много прокси) |
+| `routes.txt` | Candidate routes (one per line, `#` comments): `direct`, `http://...`, `socks5h://...`, `wss://<worker>.workers.dev:8443/apiws@<edge_ip>` |
+| `token.txt` | `RELAY_TOKEN` secret (`chmod 600`, created by `setup.sh`). Takes precedence over `AGROUTE_RELAY_TOKEN`. |
+| `pin.txt` | Optional: manually pin one route (useful if you have many proxies) |
 
 ---
 
-## Переменные окружения
+## Environment Variables
 
-| Переменная | По умолчанию | Описание |
+| Variable | Default | Description |
 |---|---|---|
-| `AGROUTE_RELAY_TOKEN` | из `token.txt` | Секрет воркера |
-| `AGROUTE_FAKE` | `1` (в `agroute-run`) | Включить/выключить Linux `fake`-приманку (`1` / `0`) |
-| `AGROUTE_FAKE_SNI` | `www.google.com` | Имя SNI в приманке (на другом провайдере может помочь другое белое имя, например `vk.com`) |
-| `AGROUTE_FAKE_TTL` | `12` | TTL приманки (на другом провайдере попробуйте `6`–`16`) |
-| `AGROUTE_DENY` | `RU,BY,CN,HK,MO,IR,KP,SY,CU,AF,MM` | Дополнительно исключённые коды стран |
-| `AGROUTE_LANG` | авто (`LC_ALL`/`LANG`) | Язык вывода: `en`, `ru`, `zh` |
-| `AGROUTE_VERBOSE` | `0` | `1` — подробные логи соединений в `stderr` |
+| `AGROUTE_RELAY_TOKEN` | from `token.txt` | Worker secret |
+| `AGROUTE_FAKE` | `1` (in `agroute-run`) | Enable/disable Linux `fake` decoy (`1` / `0`) |
+| `AGROUTE_FAKE_SNI` | `www.google.com` | Decoy SNI hostname |
+| `AGROUTE_FAKE_TTL` | `12` | Decoy TTL (try `6`–`16` depending on your ISP) |
+| `AGROUTE_DENY` | `RU,BY,CN,HK,MO,IR,KP,SY,CU,AF,MM` | Extra denied country codes |
+| `AGROUTE_LANG` | auto (`LC_ALL`/`LANG`) | Output language: `en`, `ru`, `zh` |
+| `AGROUTE_VERBOSE` | `0` | `1` — verbose connection logs on `stderr` |
 
 ---
 
-## Лимиты Cloudflare Free (Durable Objects)
+## Cloudflare Free Limits (Durable Objects)
 
-Сброс каждый день в **00:00 UTC**:
-- **Запросы:** **100 000 / сутки** (включая HTTP-запросы **и сообщения WebSocket**).
-- **Время работы (Duration):** **13 000 GB-s / сутки** (~28 часов активного времени на 128 МБ isolate).
-- **SQLite-хранилище:** 5 ГБ (**мы храним 0 байт**).
-
----
-
-## FAQ (частые вопросы)
-
-**Зачем в `wrangler.toml` указан SQLite (`new_sqlite_classes`)?**
-Мы **ничего** не храним в базе данных (0 таблиц, 0 байт). На бесплатном тарифе Cloudflare создавать `Durable Object` разрешено только с SQLite-бэкендом — мы используем его исключительно ради `locationHint` (`enam` / `weur`).
-
-**Почему все маршруты возвращают `INVALID_TRACE (-)`?**
-Чаще всего не совпал `RELAY_TOKEN` между воркером и `~/.config/agroute/token.txt` (воркер отвечает `404`). Проверьте через `./setup.sh` или уберите старую переменную окружения `AGROUTE_RELAY_TOKEN`.
-
-**Почему в `agroute` появилось `502 Bad Gateway`?**
-Провайдер/ТСПУ мог заморозить или потерять пакет на попытке открытия WS-туннеля. Попробуйте:
-1. запустить с `AGROUTE_VERBOSE=1`, чтобы увидеть точную причину;
-2. подобрать `AGROUTE_FAKE_TTL` (например, `6`, `8`, `10`, `12`, `16`) или `AGROUTE_FAKE_SNI`;
-3. либо запустить рядом `zapret`/`zapret2` и поставить `AGROUTE_FAKE=0`.
-
-**Почему `400: User location is not supported`?**
-Обычный Cloudflare Worker (без `Durable Object`) при входе из РФ часто выходит из пула с `RU`/`HK` GeoIP. Убедитесь, что задеплоен актуальный `worker/worker.js` с `RegionDO` (`locationHint: "enam"` / `"weur"`), и проверьте `/do-trace?hint=enam`.
-
-**Почему в подробном логе (`AGROUTE_VERBOSE=1`) есть `403` на `github.com` или `auto-updater`?**
-Это нормально: в белом списке воркера намеренно разрешены только нужные Google-хосты (`google.com`, `googleapis.com`, `gstatic.com`, `googleusercontent.com`). Для работы чата `agy` эти домены не требуются.
-
-**У меня сработало на одном провайдере, а на мобильном/другом — нет. Почему?**
-Потому что:
-- разные провайдеры по-разному маршрутизируют Anycast IP Cloudflare (`FRA`, `HEL`, `HKG`, `AMS`);
-- у разных провайдеров разное число хопов до ТСПУ (нужен другой `AGROUTE_FAKE_TTL`) и разные списки разрешённых `SNI` (нужен другой `AGROUTE_FAKE_SNI`).
-
-**Видит ли воркер мои сообщения или пароль?**
-Нет: `agy` использует TLS напрямую до серверов Google внутри TCP-потока (`cloudflare:sockets`). Воркер перекладывает только зашифрованные байты.
-
-**Почему `agroute` не работает с моим старым `strategies.txt` / кешем?**
-В `agroute` намеренно нет кеша маршрутов и `streak`-счётчика: у Cloudflare исходящий IP может поменяться между соседними запусками, поэтому проверка всегда идёт вживую.
+Reset daily at **00:00 UTC**:
+- **Requests:** **100,000 / day** (includes HTTP requests **and WebSocket messages**).
+- **Duration:** **13,000 GB-s / day** (~28 hours active wall-clock time on a 128 MB isolate).
+- **SQLite storage:** 5 GB (**0 bytes used** — required only to enable Durable Objects on the Free plan).
 
 ---
 
-## Сборка и тесты
+## Build & Tests
 
 ```sh
 cd agroute
-cargo test
-cargo build --release
+cargo test --locked
+cargo build --release --locked
 ```
