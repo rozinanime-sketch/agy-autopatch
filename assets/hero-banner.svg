@@ -1,0 +1,92 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 320" width="1200" height="320" role="img" aria-label="agy-autopatch banner">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0b0d11"/>
+      <stop offset="55%" stop-color="#141820"/>
+      <stop offset="100%" stop-color="#0e1117"/>
+    </linearGradient>
+    <linearGradient id="orangeGlow" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#ff6b1a"/>
+      <stop offset="100%" stop-color="#ff9b42"/>
+    </linearGradient>
+    <linearGradient id="diagShade" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#ff6b1a" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#ff6b1a" stop-opacity="0.0"/>
+    </linearGradient>
+    <pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M 32 0 L 0 0 0 32" fill="none" stroke="#232a35" stroke-width="1" stroke-opacity="0.65"/>
+    </pattern>
+    <pattern id="stripes" width="16" height="16" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+      <rect width="7" height="16" fill="#ff6b1a" fill-opacity="0.22"/>
+    </pattern>
+  </defs>
+
+  <!-- Base background -->
+  <rect width="1200" height="320" rx="12" fill="url(#bg)"/>
+  <rect width="1200" height="320" rx="12" fill="url(#grid)"/>
+
+  <!-- Right tactical angular geometry -->
+  <polygon points="790,0 1200,0 1200,320 690,320" fill="#181e28" fill-opacity="0.62"/>
+  <polygon points="850,0 1040,0 910,320 720,320" fill="url(#diagShade)"/>
+  <line x1="790" y1="0" x2="690" y2="320" stroke="#2f3947" stroke-width="1.5"/>
+  <line x1="850" y1="0" x2="750" y2="320" stroke="#ff6b1a" stroke-width="2" stroke-opacity="0.55"/>
+
+  <!-- Hazard stripe bar -->
+  <rect x="0" y="0" width="1200" height="5" fill="url(#orangeGlow)"/>
+  <rect x="944" y="26" width="216" height="14" fill="url(#stripes)"/>
+
+  <!-- Subtle tactical corner brackets -->
+  <path d="M 28 48 L 28 28 L 48 28" fill="none" stroke="#ff6b1a" stroke-width="2"/>
+  <path d="M 1172 272 L 1172 292 L 1152 292" fill="none" stroke="#ff6b1a" stroke-width="2"/>
+  <path d="M 28 272 L 28 292 L 48 292" fill="none" stroke="#364152" stroke-width="1.5"/>
+  <path d="M 1172 48 L 1172 28 L 1152 28" fill="none" stroke="#364152" stroke-width="1.5"/>
+
+  <!-- Top eyebrow tag -->
+  <rect x="64" y="64" width="248" height="24" rx="2" fill="#1b222c" stroke="#2f3947" stroke-width="1"/>
+  <rect x="64" y="64" width="4" height="24" fill="#ff6b1a"/>
+  <text x="80" y="80" fill="#ff8f4d" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" letter-spacing="1.6">AGPATCH // v1.4 · CROSS-OS</text>
+
+  <!-- Main title -->
+  <text x="64" y="154" fill="#eef2f7" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, sans-serif" font-size="60" font-weight="800" letter-spacing="-1">agy-autopatch</text>
+  <rect x="64" y="170" width="96" height="4" fill="url(#orangeGlow)"/>
+
+  <!-- Subtitle -->
+  <text x="64" y="210" fill="#9aa5b5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, sans-serif" font-size="18.5" font-weight="500">Client-side region bypass &amp; auto-repair for Google Antigravity</text>
+
+  <!-- Feature chips -->
+  <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" letter-spacing="0.8">
+    <rect x="64" y="238" width="112" height="30" rx="3" fill="#171d26" stroke="#2f3947"/>
+    <circle cx="80" cy="253" r="3.5" fill="#22c55e"/>
+    <text x="92" y="257" fill="#dce3ed">LINUX</text>
+
+    <rect x="188" y="238" width="114" height="30" rx="3" fill="#171d26" stroke="#2f3947"/>
+    <circle cx="204" cy="253" r="3.5" fill="#22c55e"/>
+    <text x="216" y="257" fill="#dce3ed">MACOS</text>
+
+    <rect x="314" y="238" width="128" height="30" rx="3" fill="#171d26" stroke="#2f3947"/>
+    <circle cx="330" cy="253" r="3.5" fill="#22c55e"/>
+    <text x="342" y="257" fill="#dce3ed">WINDOWS</text>
+
+    <rect x="454" y="238" width="160" height="30" rx="3" fill="#1d1814" stroke="#ff6b1a" stroke-opacity="0.7"/>
+    <circle cx="470" cy="253" r="3.5" fill="#ff6b1a"/>
+    <text x="482" y="257" fill="#ffb07d">+ AGROUTE (RUST)</text>
+  </g>
+
+  <!-- Right side abstract tactical radar / node graphic -->
+  <g transform="translate(1015, 168)">
+    <polygon points="0,-84 73,-42 73,42 0,84 -73,42 -73,-42" fill="#11161e" stroke="#2f3947" stroke-width="1.5"/>
+    <polygon points="0,-58 50,-29 50,29 0,58 -50,29 -50,-29" fill="none" stroke="#ff6b1a" stroke-width="1.5" stroke-opacity="0.55" stroke-dasharray="6 4"/>
+    <line x1="-88" y1="0" x2="88" y2="0" stroke="#263040" stroke-width="1"/>
+    <line x1="0" y1="-98" x2="0" y2="98" stroke="#263040" stroke-width="1"/>
+    <path d="M -26 6 L -6 26 L 30 -18" fill="none" stroke="#ff6b1a" stroke-width="6" stroke-linecap="square" stroke-linejoin="miter"/>
+    <circle cx="0" cy="-84" r="3.5" fill="#ff6b1a"/>
+    <circle cx="73" cy="42" r="3.5" fill="#22c55e"/>
+    <circle cx="-73" cy="42" r="3.5" fill="#38bdf8"/>
+  </g>
+
+  <!-- Minimal bottom-right telemetry labels -->
+  <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#6b7687" letter-spacing="1.2">
+    <text x="904" y="286">MOD // 01-PATCH</text>
+    <text x="1036" y="286">MOD // 02-ROUTE</text>
+  </g>
+</svg>
