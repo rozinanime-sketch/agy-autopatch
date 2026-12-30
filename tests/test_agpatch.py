@@ -243,16 +243,20 @@ class TestGoSymbols(unittest.TestCase):
         broken = ap.GoSymbols(bytes(data))
         self.assertEqual(broken.name(0), "")
 
-    def test_nonzero_text_start_rejected(self):
-        # entryoff отсчитываются от начала .text; чужой textStart увёл бы всё
+    def test_nonzero_text_start_ignored_when_invalid(self):
+        # Невалидный textStart не должен уводить базу (hdr_base отбрасывается),
+        # но сама таблица остаётся пригодной с базой .text/moduledata.
         data = synth.build_x64("elf")
         tab_at = len(data) - len(synth.pclntab(
             synth._fill_names(synth.X64_NAMES), synth._entries()))
         for start in (0x4000, 0x100000):
             bad = bytearray(data)
             struct.pack_into("<Q", bad, tab_at + 0x18, start)
-            self.assertFalse(ap.GoSymbols(bytes(bad)).ok,
-                             f"textStart=0x{start:X} должен отвергаться")
+            syms = ap.GoSymbols(bytes(bad))
+            self.assertTrue(syms.ok)
+            self.assertIsNone(syms.hdr_base,
+                              f"невалидный textStart=0x{start:X} не должен стать hdr_base")
+            self.assertEqual(syms.base, syms.foff)
 
     def test_wrong_ptr_size_rejected(self):
         data = bytearray(synth.build_x64("elf"))
@@ -318,6 +322,54 @@ class TestLocate(unittest.TestCase):
         for f in found:
             self.assertEqual(len(f.patched), 1)
             self.assertEqual(len(f.stock), 0)
+
+    def test_x64_s1_variant_with_nop_before_je(self):
+        # 1.6.6: между cmp и je компилятор вставил двухбайтный nop 66 90.
+        data = synth.build_x64("elf", nop_before_je=True)
+        found = ap.scan(data, "x64", ap.GoSymbols(data))
+        s1 = [f for f in found if f.site.id == "x64_s1"][0]
+        self.assertEqual(len(s1.stock), 1)
+        self.assertEqual(len(s1.patched), 0)
+        self.assertIn("по символам", s1.mode)
+
+    def test_x64_s1_nop_variant_patch_and_restore(self):
+        data = synth.build_x64("elf", nop_before_je=True)
+        syms = ap.GoSymbols(data)
+        site = ap.X64HasValidAuth()
+        off = [f for f in ap.scan(data, "x64", syms)
+               if f.site.id == "x64_s1"][0].offset
+        new = site.patch(data, off)
+        self.assertEqual(len(new), 8)
+        patched = data[:off] + new + data[off + 8:]
+        # пропатченная форма распознаётся как patched, а не как stock
+        found = ap.scan(patched, "x64", ap.GoSymbols(patched))
+        s1 = [f for f in found if f.site.id == "x64_s1"][0]
+        self.assertEqual(len(s1.patched), 1)
+        self.assertEqual(len(s1.stock), 0)
+        # без sidecar цель je в длинной форме не восстановить — restore
+        # честно отказывает, а не угадывает
+        self.assertIsNone(site.restore(patched, off))
+
+    def test_x64_s1_nop_variant_passes_meaning(self):
+        data = synth.build_x64("elf", nop_before_je=True)
+        syms = ap.GoSymbols(data)
+        found = ap.scan(data, "x64", syms)
+        rows = ap.selftest(data, syms, found)
+        meaning = [r for r in rows if r[2] == "смысл площадок"][0]
+        self.assertTrue(meaning[1], meaning[3])
+        self.assertIn("2 проверено", meaning[3])
+
+    def test_mode_keeps_symbol_attempt_when_pattern_also_fails(self):
+        # Функция по символам найдена, но инструкция внутри изменилась,
+        # и запасной шаблон тоже пуст: в отчёте должно остаться видно,
+        # что символы уже проверяли — иначе причина ошибки неразличима.
+        data = synth.build_x64("elf")
+        idx = data.index(b"\x80\x78\x08\x00\x74")
+        bad = data[:idx] + b"\x81\x78\x08\x00\x00\x00" + data[idx + 6:]
+        found = ap.scan(bad, "x64", ap.GoSymbols(bad))
+        s1 = [f for f in found if f.site.id == "x64_s1"][0]
+        self.assertIn("по символам", s1.mode)
+        self.assertIn("шаблону пусто", s1.mode)
 
 
 # ══════════════════════════════════════════════════════════════════════════
@@ -1513,3 +1565,65 @@ class TestModernImprovements(Tmp):
 
         self.assertIn("codesign --verify:", msg)
         self.assertIn("invalid signature", msg)
+
+
+class TestMeaningAndSelftest(unittest.TestCase):
+    def test_x64_s1_166_with_prefix_nop(self):
+        site = ap.X64HasValidAuth()
+        # cmp byte [rax+8], 0 ; 66 90 ; je +0x47
+        stock = b"\x80\x78\x08\x00\x66\x90\x74\x47"
+        self.assertIsNotNone(site.inner.fullmatch(stock))
+        self.assertIsNone(ap.meaning_failure(site, stock, 0, False))
+
+        patched = site.patch(stock, 0)
+        self.assertEqual(patched, b"\xc6\x40\x08\x01\x90\x90\x90\x90")
+        self.assertIsNotNone(site.inner_patched.fullmatch(patched))
+        self.assertIsNone(ap.meaning_failure(site, patched, 0, True))
+        # В 8-байтной форме цель je утеряна -> откат только по sidecar.
+        self.assertIsNone(site.restore(patched, 0))
+
+    def test_meaning_failure_rejects_unknown_opcode_and_mismatch(self):
+        site = ap.X64HasValidAuth()
+        # Незнакомый опкод (0x0F 0x0B = ud2) -> декодер отказывает.
+        self.assertIsNotNone(ap.meaning_failure(site, b"\x0f\x0b\x00\x00\x00\x00", 0, False))
+        # Другая инструкция (xor eax, eax; ret) не совпадает с ожидаемым cmp/je.
+        self.assertIsNotNone(ap.meaning_failure(site, b"\x31\xc0\xc3", 0, False))
+
+    def test_selftest_ok_on_synth_elf_and_detects_bad_base(self):
+        data = synth.build_x64("elf")
+        syms = ap.GoSymbols(data)
+        found = ap.scan(data, "x64", syms)
+        checks = ap.selftest(data, syms, found)
+        self.assertFalse(any(crit and not ok for crit, ok, _n, _d in checks))
+        self.assertEqual(syms.bodies_outside_text(), 0)
+
+        # Сдвигаем базу за пределы .text — selftest обязан поймать.
+        syms.base = syms.foff + syms.text_size + 0x1000
+        self.assertGreater(syms.bodies_outside_text(), 0)
+        bad_checks = ap.selftest(data, syms, found)
+        self.assertTrue(any(crit and not ok for crit, ok, _n, _d in bad_checks))
+
+    def test_sites_meaning_gate_blocks_bad_patch(self):
+        site = ap.X64HasValidAuth()
+        f = ap.Found(site, [0], [], "по шаблону")
+        msgs = []
+        ok = ap.sites_meaning_gate(b"\x31\xc0\xc3\x90\x90\x90", [f], msgs.append)
+        self.assertFalse(ok)
+        self.assertTrue(any("смысл не сошёлся" in m for m in msgs))
+
+    def test_locate_reports_symbol_fallback_mode(self):
+        class DummySyms:
+            ok = True
+
+            def families(self, _pat):
+                return [0]
+
+            def body(self, _i):
+                return 0, 4
+
+        site = ap.X64HasValidAuth()
+        data = b"\x00\x00\x00\x00"
+        stock, patched, mode = site.locate(data, DummySyms())
+        self.assertEqual(stock, [])
+        self.assertEqual(patched, [])
+        self.assertEqual(mode, "по символам (1 функц.), по шаблону пусто")

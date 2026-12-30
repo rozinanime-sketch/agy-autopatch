@@ -48,7 +48,7 @@ import subprocess
 import sys
 import time
 
-VERSION = "1.4.3"
+VERSION = "1.4.4"
 SIDECAR_SUFFIX = ".agpatch.json"
 
 
@@ -67,6 +67,7 @@ class Site:
     desc = ""          # что это за проверка, для --check
     length = 0         # сколько байт занимает площадка
     family = None      # регэксп по имени Go-функции (если ищем по символам)
+    isa = "x64"        # как читать инструкции на этой площадке
 
     stock = None       # длинная сигнатура по всему файлу
     patched = None     # та же площадка после патча
@@ -75,6 +76,11 @@ class Site:
     inner_patched = None
     optional = False   # площадка есть только в новых версиях agy
     prefix = 0         # с какого байта тела начинается inner (0 — с начала)
+    # Смысл площадки: последовательность инструкций, которую обязан увидеть
+    # декодер. Байтовая сигнатура доказывает «здесь ровно эти байты», смысл —
+    # «здесь ровно эта проверка». Проверяется в отчёте и перед записью файла.
+    means = ()             # ожидаемые инструкции в стоковом виде
+    means_patched = ()     # ожидаемые инструкции после патча
 
     def locate(self, data, syms):
         """(смещения стоковых, смещения пропатченных, каким способом искали).
@@ -84,9 +90,11 @@ class Site:
         pclntab не разобран или имён не нашлось — длинная сигнатура по файлу.
         """
         stock, patched, mode = [], [], "по шаблону"
+        sym_mode = None
         if syms.ok and self.family:
             ids = syms.families(self.family)
             mode = f"по символам ({len(ids)} функц.)"
+            sym_mode = mode
             for i in ids:
                 start, size = syms.body(i)
                 if size <= 0:
@@ -100,7 +108,14 @@ class Site:
                 and not (self.optional and syms.ok)):
             stock = [m.start() + self.at for m in self.stock.finditer(data)]
             patched = [m.start() + self.at for m in self.patched.finditer(data)]
-            mode = "по шаблону"
+            if sym_mode is None:
+                mode = "по шаблону"
+            elif stock or patched:
+                mode = f"{sym_mode}, запасной шаблон"
+            else:
+                # Строка «по шаблону» одна скрывала бы, что символы уже были
+                # опрошены и функция на месте — важно при разборе жалоб.
+                mode = f"{sym_mode}, по шаблону пусто"
         return stock, patched, mode
 
     def patch(self, data, off):
@@ -117,11 +132,14 @@ class X64HasValidAuth(Site):
 
     Между 1.5.18 и 1.5.22 хвост сдвинулся ([rsp+0x70] → [rsp+0x78]), поэтому
     в длинной сигнатуре хвост записан как [0x70|0x78].
+    В 1.6.6 компилятор вставил между cmp и je двухбайтный nop `66 90`:
+    `80 78 08 00 66 90 74 47` вместо `80 78 08 00 74 3a`. Смысл тот же,
+    меняется только длина площадки (8 вместо 6).
     """
 
     id = "x64_s1"
     desc = "hasValidAuth (PersonalAuthValidator.Validate)"
-    length = 6
+    length = 6             # форма до 1.6.6; вариант 1.6.6 — 8 байт
     family = re.compile(
         r"authclient\.\(\*PersonalAuthValidator\)\.Validate$"
         r"|authclient\.checkEnterpriseOnboarding$")
@@ -132,8 +150,13 @@ class X64HasValidAuth(Site):
     patched = re.compile(
         rb"\x48\x85\xdb\x75.\xc6\x40\x08\x01\x90\x90"
         rb"\x48\x8b\x54\x24[\x70\x78]\x48\x89\x50", re.S)
-    inner = re.compile(rb"\x80[\x78-\x7f]\x08\x00\x74.")
-    inner_patched = re.compile(rb"\xc6[\x40-\x47]\x08\x01")
+    inner = re.compile(rb"\x80[\x78-\x7f]\x08\x00(?:\x66\x90)?\x74.")
+    # Длинный вариант (1.6.6) обязан идти первым: у короткой формы после
+    # nop идёт `48 8b ...`, а не ещё два nop, так что перекрытия нет.
+    inner_patched = re.compile(
+        rb"\xc6[\x40-\x47]\x08\x01(?:\x90\x90\x90\x90|\x90\x90)")
+    means = (r"cmp byte \[r\w+\+0x8\], 0x0", r"je [+-]\d+")
+    means_patched = (r"mov byte \[r\w+\+0x8\], 0x1",)
 
     @staticmethod
     def _reg(data, off):
@@ -141,10 +164,20 @@ class X64HasValidAuth(Site):
         return data[off + 1] & 0x07
 
     def patch(self, data, off):
-        # cmp byte [reg+8],0 ; je  ->  mov byte [reg+8],1 ; nop ; nop
-        return bytes([0xC6, 0x40 | self._reg(data, off), 0x08, 0x01, 0x90, 0x90])
+        # cmp byte [reg+8],0 ; [66 90] ; je -> mov byte [reg+8],1 ; nop...
+        # Длина патча равна длине места: с nop между cmp и je (1.6.6)
+        # площадка 8 байт, без него (до 1.6.6) — 6.
+        head = bytes([0xC6, 0x40 | self._reg(data, off), 0x08, 0x01])
+        if data[off + 4:off + 6] == b"\x66\x90":
+            return head + b"\x90" * 4
+        return head + b"\x90" * 2
 
     def restore(self, data, off):
+        if data[off + 4:off + 8] == b"\x90" * 4:
+            # В длинной форме при патче утеряна цель je: смещение перехода
+            # стёрто, а взять его неоткуда (в короткой форме цель читается
+            # из предшествующего jne). Такая площадка снимается по sidecar.
+            return None
         reg = self._reg(data, off)
         fail = off + data[off - 1]           # цель jne стоит перед площадкой
         je = (fail - (off + 6)) & 0xFF
@@ -168,6 +201,9 @@ class X64Eligibility(Site):
         rb"\xc6\x41\x08\x01\xe9....\x90\x48\x89\xc8", re.S)
     inner = re.compile(rb"\x80[\x79-\x7f]\x08\x00\x0f\x85")
     inner_patched = re.compile(rb"\xc6[\x41-\x47]\x08\x01")
+    means = (r"cmp byte \[r\w+\+0x8\], 0x0", r"jne [+-]\d+", r"mov rax, rcx")
+    means_patched = (r"mov byte \[r\w+\+0x8\], 0x1", r"jmp [+-]\d+",
+                     r"mov rax, rcx")
 
     @staticmethod
     def _reg(data, off):
@@ -205,6 +241,11 @@ class ArmHasValidAuth(Site):
         rb"\xe3\x13\x48\xa9\x03\x10\x06\xa9", re.S)
     inner = re.compile(rb".\x20\x40\x39..[\x00-\x07]\x36", re.S)
     inner_patched = re.compile(rb".\x00\x80\x52.\x20\x00\x39", re.S)
+    isa = "arm64"
+    # ldrb читает ФЛАГ (на байт), tbz проверяет его нулевой бит. Патч меняет
+    # чтение на запись единицы: то же место, но смысл обратный.
+    means = (r"ldrb w\d+, \[x\d+, #0x[0-9a-f]+\]", r"tbz w\d+, #0x0, [+-]\d+")
+    means_patched = (r"movz w\d+, #0x1", r"strb w\d+, \[x\d+, #0x[0-9a-f]+\]")
 
     def patch(self, data, off):
         # ldrb wN,[xR,#imm] разбирается на поля и собирается обратно как
@@ -240,6 +281,9 @@ class ArmEligibility(Site):
         rb"\xe4\x97\x10\xa9\xe6\x9f\x11\xa9", re.S)
     inner = re.compile(rb".\x20\x40\x39..[\x00-\x07]\x37", re.S)
     inner_patched = re.compile(rb".\x00\x80\x52..[\x00-\x07]\x37", re.S)
+    isa = "arm64"
+    means = (r"ldrb w\d+, \[x0, #0x8\]", r"tbnz w\d+, #0x0, [+-]\d+")
+    means_patched = (r"movz w\d+, #0x1",)
 
     def patch(self, data, off):
         w = data[off] & 0x1F
@@ -261,6 +305,9 @@ class X64UnifiedLoginFlag(Site):
     family = re.compile(r"authclient\.unifiedLoginFlow\.usesLoginPlanSelection$")
     inner = re.compile(rb"\xb8\x01\x00\x00\x00\xc3")
     inner_patched = re.compile(rb"\x31\xc0\x90\x90\x90\xc3")
+    # nop-ы не входят в смысл: их число — договорённость о длине, а не логика
+    means = ("mov eax, 0x1", "ret")
+    means_patched = ("xor eax, eax", "ret")
 
     def patch(self, data, off):
         return b"\x31\xc0\x90\x90\x90"          # xor eax,eax; nop; nop; nop
@@ -280,6 +327,8 @@ class X64UnifiedLoginMethod(Site):
         r"authclient\.\(\*unifiedLoginFlow\)\.usesLoginPlanSelection$")
     inner = re.compile(rb"\xb8\x01\x00\x00\x00\x5d\xc3")
     inner_patched = re.compile(rb"\x31\xc0\x5d\xc3\x90\x90\x90")
+    means = ("mov eax, 0x1", "pop rbp", "ret")
+    means_patched = ("xor eax, eax", "pop rbp", "ret")
 
     def patch(self, data, off):
         return b"\x31\xc0\x5d\xc3\x90\x90\x90"  # xor eax,eax; pop rbp; ret; nop3
@@ -298,6 +347,8 @@ class X64CheckFreeTier(Site):
     family = re.compile(r"authclient\.checkFreeTierEligibility$")
     inner = re.compile(rb"\x4c\x8d\xa4\x24\x68\xff\xff\xff")
     inner_patched = re.compile(rb"\x31\xc0\xc3\x90\x90\x90\x90\x90")
+    means = (r"lea r12, \[rsp-0x[0-9a-f]+\]",)
+    means_patched = ("xor eax, eax", "ret")
 
     def patch(self, data, off):
         return b"\x31\xc0\xc3\x90\x90\x90\x90\x90"  # xor eax,eax; ret; nop5
@@ -317,6 +368,8 @@ class X64ValidateConsumerPlan(Site):
     prefix = 5
     inner = re.compile(rb"\x48\x85\xc0\x0f\x84\x86\x00\x00\x00")
     inner_patched = re.compile(rb"\x48\x85\xc0\xe9\x87\x00\x00\x00\x90")
+    means = ("test rax, rax", r"je [+-]\d+")
+    means_patched = ("test rax, rax", r"jmp [+-]\d+")
 
     def patch(self, data, off):
         disp = int.from_bytes(data[off + 5:off + 9], "little", signed=True)
@@ -338,6 +391,8 @@ class X64HasEligibilityBlock(Site):
     family = re.compile(r"store\.\(\*Store\)\.HasEligibilityBlock$")
     inner = re.compile(rb"\x48\x85\xc0\x74\x1f")
     inner_patched = re.compile(rb"\x31\xc0\xc3\x90\x90")
+    means = ("test rax, rax", r"je [+-]\d+")
+    means_patched = ("xor eax, eax", "ret")
 
     def patch(self, data, off):
         return b"\x31\xc0\xc3\x90\x90"
@@ -357,6 +412,8 @@ class X64ShouldStartUnifiedPlanSelection(Site):
         r"store\.\(\*Store\)\.ShouldStartUnifiedPlanSelection$")
     inner = re.compile(rb"\x48\x85\xc0\x74\x34")
     inner_patched = re.compile(rb"\x31\xc0\xc3\x90\x90")
+    means = ("test rax, rax", r"je [+-]\d+")
+    means_patched = ("xor eax, eax", "ret")
 
     def patch(self, data, off):
         return b"\x31\xc0\xc3\x90\x90"
@@ -372,6 +429,302 @@ SITES = {
             X64ShouldStartUnifiedPlanSelection()],
     "arm64": [ArmHasValidAuth(), ArmEligibility()],
 }
+
+
+# ══════════════════════════════════════════════════════════════════════════
+#  Смысл площадки, а не только совпадение байтов
+# ══════════════════════════════════════════════════════════════════════════
+# Байтовая сигнатура отвечает на вопрос «лежат ли здесь ровно эти байты».
+# На вопрос «та ли это инструкция» она не отвечает: другой регистр, лишний
+# nop или переставленные операнды дают другие байты при том же смысле. А
+# путь «по шаблону» (когда pclntab не разобран) вообще не знает, что перед
+# ним код, а не данные.
+#
+# Поэтому у каждой площадки объявлен ещё и СМЫСЛ — последовательность
+# инструкций, которую обязан увидеть декодер. Декодер намеренно крошечный:
+# разбираются только формы, которые встречаются в площадках и рядом с ними,
+# а на любой незнакомый опкод он отвечает None — отказом, а не догадкой.
+# Площадку, смысл которой не подтвердился, патчер не трогает: писать байты
+# в место, которое не понято, хуже, чем остановиться и сказать об этом.
+
+_X64_R64 = ("rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
+            "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15")
+_X64_R32 = ("eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi",
+            "r8d", "r9d", "r10d", "r11d", "r12d", "r13d", "r14d", "r15d")
+
+
+def _disp(v):
+    """Смещение в виде, который читает и человек, и регулярка."""
+    return f"+0x{v:x}" if v >= 0 else f"-0x{-v:x}"
+
+
+def _x64_insn(data, off):
+    """(текст, длина) для знакомых форм x86-64; None — форма незнакома."""
+    if off + 2 > len(data):
+        return None
+    b0, b1 = data[off], data[off + 1]
+
+    if b0 == 0x90:
+        return "nop", 1
+    # Префиксный nop 66 90: компилятор Go ставит его перед ветвлением
+    # (в 1.6.6 — между cmp и je в x64_s1). Это nop, а не инструкция.
+    if b0 == 0x66 and b1 == 0x90:
+        return "nop", 2
+    if b0 == 0xC3:
+        return "ret", 1
+    if b0 == 0xCC:
+        return "int3", 1
+    if b0 == 0x55:
+        return "push rbp", 1
+    if b0 == 0x5D:
+        return "pop rbp", 1
+    # Ветвления печатаем относительным смещением: абсолютный адрес тут не
+    # нужен, а база для него как раз и под вопросом.
+    if b0 in (0x74, 0x75, 0xEB):
+        rel = int.from_bytes(data[off + 1:off + 2], "little", signed=True)
+        mnem = {0x74: "je", 0x75: "jne", 0xEB: "jmp"}[b0]
+        return f"{mnem} {rel:+d}", 2
+    if b0 == 0xE9 and off + 5 <= len(data):
+        rel = int.from_bytes(data[off + 1:off + 5], "little", signed=True)
+        return f"jmp {rel:+d}", 5
+    if b0 == 0x0F and off + 6 <= len(data) and b1 in (0x84, 0x85):
+        rel = int.from_bytes(data[off + 2:off + 6], "little", signed=True)
+        return f"{'je' if b1 == 0x84 else 'jne'} {rel:+d}", 6
+    # Длинный nop (0f 1f /0): встречается в прологах Go между инструкциями.
+    if b0 == 0x0F and b1 == 0x1F and off + 3 <= len(data):
+        mod = data[off + 2] >> 6
+        if mod == 3:
+            return None
+        size = 3 + (1 if mod == 1 else 4 if mod == 2 else 0)
+        if off + size > len(data):
+            return None
+        return "nop", size
+
+    if b0 == 0x48 and off + 3 <= len(data):
+        b2 = data[off + 2]
+        if b1 in (0x89, 0x01) and b2 >= 0xC0:      # mov / add r64, r64
+            return (f"{'mov' if b1 == 0x89 else 'add'} "
+                    f"{_X64_R64[b2 & 7]}, {_X64_R64[(b2 >> 3) & 7]}"), 3
+        if b1 == 0x85 and b2 >= 0xC0:              # test r64, r64
+            r = _X64_R64[b2 & 7]
+            return f"test {r}, {r}", 3
+        if b1 in (0x31, 0x33) and b2 >= 0xC0:      # xor r64, r64
+            r = _X64_R64[b2 & 7]
+            return f"xor {r}, {r}", 3
+        if b1 == 0x83 and b2 == 0xEC and off + 4 <= len(data):
+            return f"sub rsp, 0x{data[off + 3]:x}", 4
+        if b1 == 0x81 and b2 == 0xEC and off + 7 <= len(data):
+            imm = int.from_bytes(data[off + 3:off + 7], "little")
+            return f"sub rsp, 0x{imm:x}", 7
+        # mov r64, [rsp+disp8] через SIB: index нет, base = rsp
+        if b1 == 0x8B and off + 5 <= len(data) \
+                and (b2 >> 6) == 1 and (b2 & 7) == 4:
+            sib = data[off + 3]
+            if (sib & 7) == 4 and ((sib >> 3) & 7) == 4:
+                return (f"mov {_X64_R64[(b2 >> 3) & 7]}, "
+                        f"[rsp{_disp(data[off + 4])}]"), 5
+        return None
+
+    # cmp r64, [r14+disp8] — проверка стека в прологе Go.
+    if b0 == 0x49 and b1 == 0x3B and off + 4 <= len(data):
+        modrm = data[off + 2]
+        if (modrm >> 6) == 1:
+            return (f"cmp {_X64_R64[(modrm >> 3) & 7]}, "
+                    f"[{_X64_R64[(modrm & 7) + 8]}{_disp(data[off + 3])}]"), 4
+        return None
+
+    # lea r12, [rsp+disp32]
+    if (b0, b1) == (0x4C, 0x8D) and off + 8 <= len(data) \
+            and data[off + 2] == 0xA4 and data[off + 3] == 0x24:
+        disp = int.from_bytes(data[off + 4:off + 8], "little", signed=True)
+        return f"lea r12, [rsp{_disp(disp)}]", 8
+
+    # Без REX: test / xor r32, r32
+    if b0 == 0x85 and b1 >= 0xC0:
+        r = _X64_R32[b1 & 7]
+        return f"test {r}, {r}", 2
+    if b0 in (0x31, 0x33) and b1 >= 0xC0:
+        r = _X64_R32[b1 & 7]
+        return f"xor {r}, {r}", 2
+
+    # mov r32, imm32 — форма константы true
+    if 0xB8 <= b0 <= 0xBF and off + 5 <= len(data):
+        imm = int.from_bytes(data[off + 1:off + 5], "little")
+        return f"mov {_X64_R32[b0 - 0xB8]}, 0x{imm:x}", 5
+
+    # cmp r/m8, imm8
+    if b0 == 0x80 and off + 4 <= len(data):
+        modrm = data[off + 1]
+        if (modrm >> 6) == 1 and ((modrm >> 3) & 7) == 7:
+            return (f"cmp byte [{_X64_R64[modrm & 7]}"
+                    f"{_disp(data[off + 2])}], 0x{data[off + 3]:x}"), 4
+        return None
+
+    # mov r/m8, imm8
+    if b0 == 0xC6 and off + 4 <= len(data):
+        modrm = data[off + 1]
+        if (modrm >> 6) == 1 and ((modrm >> 3) & 7) == 0:
+            return (f"mov byte [{_X64_R64[modrm & 7]}"
+                    f"{_disp(data[off + 2])}], 0x{data[off + 3]:x}"), 4
+        return None
+
+    return None
+
+
+def _arm64_insn(data, off):
+    """(текст, длина) для знакомых форм AArch64; None — форма незнакома."""
+    if off + 4 > len(data):
+        return None
+    w = int.from_bytes(data[off:off + 4], "little")
+    if w == 0xD65F03C0:
+        return "ret", 4
+    if (w & 0xFFC00000) == 0x39400000:            # ldrb wt, [xn, #imm]
+        return (f"ldrb w{w & 0x1F}, [x{(w >> 5) & 0x1F}, "
+                f"#0x{(w >> 10) & 0xFFF:x}]"), 4
+    if (w & 0xFFC00000) == 0x39000000:            # strb wt, [xn, #imm]
+        return (f"strb w{w & 0x1F}, [x{(w >> 5) & 0x1F}, "
+                f"#0x{(w >> 10) & 0xFFF:x}]"), 4
+    if (w & 0x7F800000) == 0x52800000:            # movz wt, #imm16
+        return f"movz w{w & 0x1F}, #0x{(w >> 5) & 0xFFFF:x}", 4
+    if (w & 0x7E000000) == 0x36000000:            # tbz / tbnz
+        raw = (w >> 5) & 0x3FFF
+        disp = raw << 2
+        if raw & 0x2000:
+            disp -= 0x8000
+        mnem = "tbnz" if (w >> 24) & 1 else "tbz"
+        return f"{mnem} w{w & 0x1F}, #0x{(w >> 19) & 0x1F:x}, {disp:+d}", 4
+    return None
+
+
+def decode_run(site, data, off, limit):
+    """До `limit` значимых инструкций площадки; nop не считается.
+
+    None — если на пути попалась незнакомая форма: частичный разбор нельзя
+    выдавать за подтверждение смысла.
+    """
+    one = _arm64_insn if site.isa == "arm64" else _x64_insn
+    out, cur = [], off
+    for _ in range(limit * 2 + 4):
+        if len(out) >= limit:
+            break
+        r = one(data, cur)
+        if r is None:
+            return None
+        text, size = r
+        cur += size
+        if text != "nop":
+            out.append(text)
+    return out
+
+
+def meaning_failure(site, data, off, patched):
+    """None, если смысл подтверждён; иначе — чем именно он не сошёлся."""
+    specs = site.means_patched if patched else site.means
+    if not specs:
+        return None
+    decoded = decode_run(site, data, off, len(specs))
+    if decoded is None:
+        return "декодер не понял инструкцию на месте площадки"
+    if len(decoded) < len(specs):
+        return f"инструкций меньше ожидаемого: {len(decoded)} из {len(specs)}"
+    for i, pattern in enumerate(specs):
+        if not re.fullmatch(pattern, decoded[i]):
+            return (f"#{i + 1}: ожидалось «{pattern}», "
+                    f"декодировано «{decoded[i]}»")
+    return None
+
+
+# ══════════════════════════════════════════════════════════════════════════
+#  Self-test: матрица проверок под --check
+# ══════════════════════════════════════════════════════════════════════════
+# Отдельный вопрос — «правильная ли база выбрана». Ошибка в базе сдвигает
+# ВСЕ тела функций на одну и ту же величину, поэтому площадки могут найтись
+# в чужих телах и всё равно совпасть по байтам. Проверяем независимыми
+# способами: база обязана попадать в секцию кода, все тела — лежать внутри
+# .text, а если известны оба источника базы (pcHeader и moduledata) — они
+# обязаны совпасть. Плюс смысл площадок и однозначность их поиска.
+
+
+def selftest(data, syms, found):
+    """[(критично, ок, имя, подробность)] — матрица для --check."""
+    out = []
+    if not syms.ok:
+        # Не критично: без таблицы остаётся путь «по шаблону», и он рабочий.
+        # Но человек должен видеть, что проверок стало меньше.
+        out.append((False, False, "pclntab",
+                    "не разобран: база и границы функций не проверяемы"))
+    else:
+        end = syms.foff + max(syms.text_size, 1)
+        out.append((False, True, "pclntab",
+                    f"{syms.nfunc} функций, база 0x{syms.base:X}"))
+        out.append((True, syms.foff <= syms.base < end, "база в секции кода",
+                    f"0x{syms.base:X} при .text 0x{syms.foff:X}–0x{end:X}"))
+        if syms.hdr_base is not None and syms.md_base is not None:
+            out.append((True, syms.hdr_base == syms.md_base,
+                        "база из двух источников",
+                        f"pcHeader 0x{syms.hdr_base:X}, "
+                        f"moduledata 0x{syms.md_base:X}"))
+        elif syms.hdr_base is not None:
+            out.append((False, True, "база из одного источника",
+                        f"только pcHeader 0x{syms.hdr_base:X}"))
+        else:
+            out.append((False, True, "база из одного источника",
+                        f"только moduledata 0x{syms.md_base:X}"
+                        if syms.md_base is not None
+                        else "не найдена, взят .text"))
+        bad = syms.bodies_outside_text()
+        out.append((True, bad == 0, "тела внутри .text",
+                    "все" if not bad else f"{bad} тел вне .text"))
+        out.append((False, syms.names_ok, "имена в таблице",
+                    "выборка разрешилась" if syms.names_ok
+                    else "выборка не разрешилась"))
+
+    missing = [f.site.id for f in found if f.total != 1]
+    out.append((True, not missing, "площадки однозначны",
+                f"{len(found)}/{len(found)}" if not missing
+                else "не найдены: " + ", ".join(missing)))
+
+    checked, wrong = 0, []
+    for f in found:
+        off = f.offset
+        if off is None or not (f.site.means or f.site.means_patched):
+            continue
+        checked += 1
+        why = meaning_failure(f.site, data, off, bool(f.patched))
+        if why:
+            wrong.append(f"{f.site.id}: {why}")
+    out.append((True, not wrong, "смысл площадок",
+                f"{checked} проверено" if not wrong else "; ".join(wrong)))
+    return out
+
+
+def print_selftest(say, checks):
+    """Печать матрицы; возвращает число критичных отказов."""
+    say("self-test:")
+    hard = 0
+    for critical, ok, name, detail in checks:
+        if critical and not ok:
+            hard += 1
+        mark = "ok" if ok else ("ОТКАЗ" if critical else "предупр.")
+        say(f"  {mark:8} {name}: {detail}")
+    passed = sum(1 for _c, ok, _n, _d in checks if ok)
+    say(f"  итог: {passed}/{len(checks)}"
+        + (f", критичных отказов {hard}" if hard else ", критичных отказов нет"))
+    return hard
+
+
+def sites_meaning_gate(data, found, say):
+    """Остановить патч, если смысл найденной площадки не подтвердился."""
+    for f in found:
+        off = f.offset
+        if off is None:
+            continue
+        why = meaning_failure(f.site, data, off, bool(f.patched))
+        if why:
+            say(f"{f.site.id}: байты совпали, но смысл не сошёлся ({why}). "
+                f"Файл не изменён.")
+            return False
+    return True
 
 
 class Found:
@@ -1154,17 +1507,31 @@ def _container_layout(data):
     return None
 
 
-def _text_base(data, pcln_foff, fn_off, pcln_off):
+def _text_base(data, pcln_foff, fn_off, pcln_off, code_bounds=None):
     """Файловое смещение runtime.text (entryoff=0) или None.
 
     Смотрим firstmoduledata: в PIE ELF его поля задаются R_*_RELATIVE
     релокациями в .rela.dyn (+0x00 pcHeader, +0x08 funcname, +0x68 pcln,
     +0xb0 text); в не-PIE и PE/Mach-O значения лежат прямо в data.
+
+    Смещения +0x00/+0x08/+0x68/+0xb0 — это раскладка moduledata, а не наша
+    выдумка: она задана компилятором. Но полагаться на неё одну нельзя —
+    порядок полей может измениться, и тогда патчер молча потеряет символы.
+    Поэтому поле text сначала ищется по адресу +0xb0, а если его там нет,
+    берётся любое поле окна, чей адрес попадает в секцию кода: код ищется по
+    содержимому, а не по номеру поля.
     """
     lay = _container_layout(data)
     if not lay:
         return None
     segs, relas, datas = lay
+    lo, hi = code_bounds if code_bounds else (0, len(data))
+
+    def code_foff(va):
+        """VA -> файловое смещение, только если адрес внутри секции кода."""
+        f = _va_to_foff(segs, va)
+        return f if f is not None and lo <= f < hi else None
+
     pcln_va = _foff_to_va(segs, pcln_foff)
     if pcln_va is None:
         # ET_REL и неполные таблицы секций: адрес совпадает со смещением
@@ -1182,9 +1549,17 @@ def _text_base(data, pcln_foff, fn_off, pcln_off):
             if hit + 192 <= end:
                 vals = struct.unpack_from("<24Q", data, hit)
                 if vals[1] == exp_fn and vals[13] == exp_pcln:
-                    base = _va_to_foff(segs, vals[22])
+                    base = code_foff(vals[22])
                     if base is not None:
                         return base
+                    # раскладка уехала: ищем поле с адресом в секции кода
+                    best = None
+                    for k in range(16, 24):
+                        f = code_foff(vals[k])
+                        if f is not None and (best is None or f < best):
+                            best = f
+                    if best is not None:
+                        return best
             pos = hit + 8
     for off, size in relas:
         end = off + size
@@ -1202,6 +1577,7 @@ def _text_base(data, pcln_foff, fn_off, pcln_off):
             base_ro = struct.unpack_from("<Q", data, ep)[0]
             fn_ok = False
             text_va = None
+            fallback = None
             for k in range(1, 24):
                 p2 = ep + k * 24
                 if p2 + 24 > end:
@@ -1214,10 +1590,19 @@ def _text_base(data, pcln_foff, fn_off, pcln_off):
                     text_va = add2
                 elif delta > 184:
                     break
-            if fn_ok and text_va is not None and text_va > 0:
-                base = _va_to_foff(segs, text_va)
-                if base is not None:
-                    return base
+                if delta in (168, 176, 184) and add2 > 0:
+                    # 0xa8/0xb0/0xb8 — minpc/maxpc/text/etext в разных
+                    # раскладках; берём то, что реально попало в код
+                    f = code_foff(add2)
+                    if f is not None and (fallback is None or f < fallback):
+                        fallback = f
+            if fn_ok:
+                if text_va is not None and text_va > 0:
+                    base = code_foff(text_va)
+                    if base is not None:
+                        return base
+                if fallback is not None:
+                    return fallback
     return None
 
 
@@ -1251,6 +1636,9 @@ class GoSymbols:
         self.foff = 0
         self.text_size = 0
         self.base = 0
+        self.hdr_base = None    # база из pcHeader.textStart
+        self.md_base = None     # база из firstmoduledata
+        self.names_ok = False   # выборка имён действительно разрешилась
         bounds = text_bounds(data)
         if not bounds:
             return
@@ -1293,13 +1681,30 @@ class GoSymbols:
             # проверяем и это, а не только попадание внутрь файла
             if not (0 < fn_off < pc_off):
                 continue
-            # textStart должен быть нулём: entryoff в functab отсчитываются от
-            # НАЧАЛА .text, и body() прибавляет к ним файловое смещение секции.
-            # Ненулевой textStart означал бы, что таблица ссылается на другую
-            # базу и все смещения уедут. У всех проверенных сборок (ELF/PE/
-            # Mach-O, x64/ARM64, 1.5.18 и 1.5.22) он равен нулю.
-            if struct.unpack_from("<Q", data, m + 24)[0] != 0:
-                continue
+            # textStart — база, от которой отсчитываются entryoff в functab.
+            # В проверенных сборках (ELF/PE/Mach-O, x64/ARM64) линкер пишет
+            # туда ноль, и тогда базу задаёт firstmoduledata. Но это свойство
+            # конкретных сборок, а не закона: если там окажется настоящий
+            # адрес, поле надо ИСПОЛЬЗОВАТЬ, а не отбрасывать кандидата —
+            # иначе патчер молча теряет поиск по символам. Ненулевое значение
+            # принимаем только когда адрес действительно попадает в код:
+            # таблица, ссылающаяся в никуда, отвергается, как и раньше.
+            text_start = struct.unpack_from("<Q", data, m + 24)[0]
+            if text_start != 0:
+                segs = (_container_layout(data) or ([], [], []))[0]
+                hdr_base = _va_to_foff(segs, text_start) if segs else None
+                # база из заголовка обязана не только попасть в секцию кода,
+                # но и быть согласованной с таблицей: base + последний entryoff
+                # не должен вылезти за конец секции. Без этой сверки неверный,
+                # но «правдоподобный» textStart сдвинул бы все тела функций.
+                last_entry = struct.unpack_from(
+                    "<I", data, m + pc_off + (nfunc - 1) * 8)[0]
+                if hdr_base is None or not (
+                        self.foff <= hdr_base < self.foff + max(self.text_size, 1)) \
+                        or hdr_base + last_entry > self.foff + self.text_size:
+                    hdr_base = None
+            else:
+                hdr_base = None
             # ptrSize=8 и minLC=1 (x86) или 4 (ARM64)
             ptr_size, min_lc = data[m + 7], data[m + 6]
             if ptr_size != 8 or min_lc not in (1, 4):
@@ -1323,9 +1728,20 @@ class GoSymbols:
             self.nfunc = nfunc
             self.functab = functab
             self.namebase = m + fn_off
-            base = _text_base(data, m, fn_off, pc_off)
-            if base is not None and self.foff <= base < self.foff + max(self.text_size, 1):
-                self.base = base
+            # Оба источника базы запоминаем: совпадение двух независимых
+            # вычислений — доказательство, которого одно поле не даёт.
+            # self-test сверяет их между собой и падает при расхождении.
+            self.hdr_base = hdr_base
+            self.md_base = _text_base(
+                data, m, fn_off, pc_off,
+                (self.foff, self.foff + max(self.text_size, 1)))
+            if hdr_base is not None:
+                # заголовок знает базу сам — firstmoduledata не нужен
+                self.base = hdr_base
+            elif self.md_base is not None and self.foff <= self.md_base \
+                    < self.foff + max(self.text_size, 1):
+                self.base = self.md_base
+            self.names_ok = True
             self.ok = True
             return
 
@@ -1380,6 +1796,23 @@ class GoSymbols:
 
     def _entry(self, i):
         return struct.unpack_from("<I", self.d, self.functab + i * 8)[0]
+
+    def bodies_outside_text(self):
+        """Сколько тел функций начинается вне .text при выбранной базе.
+
+        Это проверка самой базы, а не таблицы: если база съехала, ВСЕ тела
+        сдвигаются на одно и то же расстояние, и часть из них выходит за
+        секцию кода. Считать дёшево — один проход по уже загруженным полям.
+        """
+        if not self.ok or not self.nfunc:
+            return 0
+        end = self.foff + max(self.text_size, 1)
+        bad = 0
+        for i in range(self.nfunc):
+            start = self.base + self._entry(i)
+            if not (self.foff <= start < end):
+                bad += 1
+        return bad
 
     def name(self, i):
         """Имя функции номер i ("" если запись битая).
@@ -1965,6 +2398,11 @@ def apply_patch(path, data, arch, found, say, check_only, close_cb=None):
         say("уже пропатчено: " + ", ".join(
             f"{f.site.id} @0x{f.offset:X}" for f in found if f.patched))
         return 0
+    # Последний рубеж перед записью: место должно быть понято, а не только
+    # совпасть по байтам. Проверка повторяется здесь нарочно — apply_patch
+    # вызывают и напрямую (тесты, скрипты), минуя отчёт.
+    if not sites_meaning_gate(data, [f for f in found if f.stock], say):
+        return 1
 
     sha_before = hash_file(path) if isinstance(data, mmap.mmap) else hashlib.sha256(data).hexdigest()
     record = {"version": 4, "arch": arch,
@@ -1984,8 +2422,11 @@ def apply_patch(path, data, arch, found, say, check_only, close_cb=None):
         record["sha256_before"] = prev.get("sha256_before") or record["sha256_before"]
     patches = []
     for site, off in todo:
-        original = bytes(data[off:off + site.length])
         new = site.patch(data, off)
+        # Длина места равна длине патча по построению. Для площадок, где
+        # форма зависит от версии бинарника (x64_s1 в 1.6.6), site.length
+        # — лишь значение по умолчанию и здесь врало бы.
+        original = bytes(data[off:off + len(new)])
         patches.append((off, new))
         say(f"  {site.id}: 0x{off:X}  {hexsp(original)}  ->  {hexsp(new)}")
         record["sites"].append({"id": site.id, "offset": off,
@@ -2399,7 +2840,12 @@ def report(path, data, arch, fmt, found, syms, say):
         # mode («по символам» / «по шаблону») печатаем сознательно: если
         # pclntab перестанет разбираться, площадки тихо найдутся байтовыми
         # шаблонами, и без этой пометки откат на менее строгий путь незаметен
-        say(f"  {f.site.id:9} {f.site.desc:44} {f.state:32} {f.mode}")
+        off = f.offset
+        mark = ""
+        if off is not None and (f.site.means or f.site.means_patched):
+            why = meaning_failure(f.site, data, off, bool(f.patched))
+            mark = " смысл: ok" if why is None else f" смысл: ОТКАЗ ({why})"
+        say(f"  {f.site.id:9} {f.site.desc:44} {f.state:32}{mark} {f.mode}")
 
 
 def _force_utf8_console():
@@ -2820,6 +3266,20 @@ def _run(path, args, optional_missing=False, kind="cli", json_out=None):
             if not args.no_notify:
                 notify("agy не пропатчен после обновления", msg)
             return 1
+
+        # Матрица проверок дешёвая (десятки миллисекунд) и отвечает на другой
+        # вопрос: понял ли патчер, что перед ним. Печатаем при --check; при
+        # обычном запуске она работает молча, но её отказ останавливает запись.
+        checks = selftest(data, syms, active)
+        if args.check:
+            print_selftest(say, checks)
+        if any(critical and not ok for critical, ok, _n, _d in checks):
+            msg = ("self-test не пройден: файл не изменён. Значит, патчер не "
+                   "уверен, что понял бинарник, — сообщите об ошибке.")
+            print(msg, file=sys.stderr)
+            if not args.no_notify:
+                notify("agy не пропатчен: self-test не пройден", msg)
+            return 3
 
         close_cb = mf.close if isinstance(data, mmap.mmap) else None
         if args.restore:

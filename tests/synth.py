@@ -30,6 +30,12 @@ X64_S1_STOCK = _h("4885db7544 80780800 743e 488b542478 488950")
 X64_S1_PATCHED = _h("4885db7544 c6400801 9090 488b542478 488950")
 X64_S1_INNER = 5            # смещение площадки (cmp) внутри сигнатуры
 
+# x64, площадка 1 в 1.6.6: компилятор вставил `66 90` (nop) между cmp и je:
+#   80 78 08 00 66 90 74 47   (было 80 78 08 00 74 3a)
+# Длина площадки 8 вместо 6.
+X64_S1N_STOCK = _h("4885db7544 80780800 6690 7447 488b542478 488950")
+X64_S1N_PATCHED = _h("4885db7544 c6400801 90909090 488b542478 488950")
+
 # x64, площадка 2: реальный контекст
 #   48 85 c0 0f 85 54 03 00 00 | 48 85 c9 0f 84 1e 02 00 00 |
 #   80 79 08 00 0f 85 14 02 00 00 | 48 89 c8
@@ -368,9 +374,14 @@ def _text_with(s1, s2, pad_byte):
     return bytes(body)
 
 
-def text_x64(stock=True):
-    """.text на x64: площадки в первых двух функциях, остальное — nop."""
-    return _text_with(X64_S1_STOCK if stock else X64_S1_PATCHED,
+def text_x64(stock=True, nop_before_je=False):
+    """.text на x64: площадки в первых двух функциях, остальное — nop.
+
+    nop_before_je — вариант 1.6.6: в x64_s1 между cmp и je стоит `66 90`.
+    """
+    s1_stock = X64_S1N_STOCK if nop_before_je else X64_S1_STOCK
+    s1_patched = X64_S1N_PATCHED if nop_before_je else X64_S1_PATCHED
+    return _text_with(s1_stock if stock else s1_patched,
                       X64_S2_STOCK if stock else X64_S2_PATCHED,
                       b"\x90")
 
@@ -382,9 +393,10 @@ def text_arm(stock=True):
                       b"\x1f\x20\x03\xd5")
 
 
-def build_x64(fmt="elf", stock=True, with_symbols=True, pe32plus=True):
+def build_x64(fmt="elf", stock=True, with_symbols=True, pe32plus=True,
+              nop_before_je=False):
     """Готовый x64-бинарник с pclntab и обеими площадками."""
-    text = text_x64(stock)
+    text = text_x64(stock, nop_before_je)
     if fmt == "elf":
         blob = elf(text)
     elif fmt == "pe":

@@ -277,6 +277,12 @@ c6 40 08 01        mov  byte [rax+8],1
 90 90              nop ; nop
 ```
 
+In `1.6.6` the compiler inserts a two-byte nop between the check and the branch:
+`80 78 08 00 66 90 74 xx`. The meaning is unchanged, only the site grows to
+eight bytes (`c6 40 08 01 90 90 90 90`); the patcher recognises both forms by
+symbol name. The long file-wide fallback signature still matches the
+pre-1.6.6 shape only.
+
 ARM64 — same semantics, different instructions:
 
 ```
@@ -544,6 +550,12 @@ separately: the `runtime.text` base resolved to `0xa222080` (`foff + 0x80`),
 both old sites (`x64_s1`, `x64_s2`) were found by symbol name, and the patcher
 reported them as already patched. Other architectures of 1.6.4 have not been
 checked.
+
+`1.6.6` (`linux_amd64`, 378 069 992 bytes) was checked after an issue report
+(#1): all eight sites are found by symbol name. Site `x64_s1` moved from six to
+eight bytes because `66 90` appeared between `cmp` and `je`; patch and rollback
+on a copy matched the original sha256. Other architectures of 1.6.6 have not
+been checked.
 
 The macOS branch is a known gap: the `codesign --force --sign -` re-signing and
 the launchd units are written but have not been exercised on real Apple hardware
